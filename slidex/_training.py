@@ -233,17 +233,12 @@ class TrainingCollector:
             pass
 
     async def _upload_loop(self) -> None:
-        import httpx
-
         base_url = os.environ.get("SLIDEX_TRAINING_UPLOAD_URL", "http://10.144.144.3:5244")
-        remote_base = os.environ.get(
-            "SLIDEX_TRAINING_UPLOAD_PATH", "/GooglePool-Secure/Apps/slidex/training"
-        )
         while True:
             attempt_id = await self._upload_queue.get()
             attempt_dir = training_dir() / attempt_id
             try:
-                ok = await self._upload_attempt(httpx, base_url, remote_base, attempt_dir)
+                ok = await self._upload_attempt(base_url, attempt_dir)
             except Exception as e:
                 logger.debug(f"training: upload {attempt_id} error: {e}")
                 ok = False
@@ -252,34 +247,56 @@ class TrainingCollector:
                 shutil.rmtree(attempt_dir, ignore_errors=True)
                 self._mark_uploaded(attempt_id)
 
-    async def _upload_attempt(self, httpx, base_url: str, remote_base: str,
-                              attempt_dir: Path) -> bool:
+    @staticmethod
+    def _http_json(url: str, *, method: str = "POST", headers: Dict[str, str] = None,
+                   payload: Optional[bytes] = None, timeout: int = 30) -> Dict[str, Any]:
+        """标准库 HTTP（项目惯例：solver/pigeonw 同款 urllib），避免引入新依赖。"""
+        import urllib.request
+        import urllib.error
+        req = urllib.request.Request(url, data=payload, method=method, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+        return json.loads(body.decode("utf-8")) if body else {}
+
+    @staticmethod
+    def _http_put(url: str, *, headers: Dict[str, str], payload: bytes,
+                  timeout: int = 30) -> int:
+        import urllib.request
+        req = urllib.request.Request(url, data=payload, method="PUT", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status
+
+    async def _upload_attempt(self, base_url: str, attempt_dir: Path) -> bool:
         if not attempt_dir.exists():
             return True  # 已被淘汰/已传，视为成功
-        async with httpx.AsyncClient(timeout=30) as client:
-            token = await self._login(client, base_url)
-            if not token:
-                return False
-            remote_dir = f"{remote_base}/{attempt_dir.name}"
-            for name in ("meta.json", "trajectory.json", "bg.png", "piece.png"):
-                fp = attempt_dir / name
-                if not fp.exists():
-                    continue
-                put = await client.put(
+        loop = asyncio.get_running_loop()
+        # 阻塞 IO 丢线程池，不占事件循环
+        token = await loop.run_in_executor(None, self._fetch_token, base_url)
+        if not token:
+            return False
+        remote_dir = f"{os.environ.get('SLIDEX_TRAINING_UPLOAD_PATH', '/GooglePool-Secure/Apps/slidex/training')}/{attempt_dir.name}"
+        for name in ("meta.json", "trajectory.json", "bg.png", "piece.png"):
+            fp = attempt_dir / name
+            if not fp.exists():
+                continue
+            status = await loop.run_in_executor(
+                None,
+                lambda fp=fp: self._http_put(
                     f"{base_url}/api/fs/put",
                     headers={
                         "Authorization": token,
                         "File-Path": f"{remote_dir}/{name}",
                         "Content-Type": "application/octet-stream",
                     },
-                    content=fp.read_bytes(),
-                )
-                if put.status_code != 200:
-                    logger.debug(f"training: put {name} -> {put.status_code}")
-                    return False
+                    payload=fp.read_bytes(),
+                ),
+            )
+            if status != 200:
+                logger.debug(f"training: put {name} -> {status}")
+                return False
         return True
 
-    async def _login(self, client, base_url: str) -> Optional[str]:
+    def _fetch_token(self, base_url: str) -> Optional[str]:
         now = time.time()
         if self._upload_token and now < self._token_expire:
             return self._upload_token
@@ -296,11 +313,15 @@ class TrainingCollector:
         if not password:
             logger.debug("training: no upload credentials, skip upload")
             return None
-        resp = await client.post(
-            f"{base_url}/api/auth/login",
-            json={"username": user, "password": password},
-        )
-        data = resp.json() if resp.status_code == 200 else {}
+        try:
+            data = self._http_json(
+                f"{base_url}/api/auth/login",
+                headers={"Content-Type": "application/json"},
+                payload=json.dumps({"username": user, "password": password}).encode("utf-8"),
+            )
+        except Exception as e:
+            logger.debug(f"training: login error: {e}")
+            return None
         token = (data.get("data") or {}).get("token")
         if not token:
             logger.debug(f"training: login failed: {data.get('message')}")
