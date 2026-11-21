@@ -10,6 +10,10 @@
   淘汰最旧样本；上传成功即删本地原件。
 - **开关**：SLIDEX_TRAINING_COLLECTOR=1 启用（默认关）。
 
+注意：OpenList 用户根（"/"）映射到 app-slidex 的 base 目录
+（/GooglePool-Secure/Apps/slidex），File-Path 用**用户相对路径**（默认
+/training/<attempt_id>/...），不是绝对挂载路径。
+
 存储布局（SLIDEX_TRAINING_DIR，默认 ~/.slidex/training）：
     <dir>/<attempt_id>/meta.json       元数据（含相对路径引用）
     <dir>/<attempt_id>/bg.png          背景图（有才落）
@@ -274,7 +278,7 @@ class TrainingCollector:
         token = await loop.run_in_executor(None, self._fetch_token, base_url)
         if not token:
             return False
-        remote_dir = f"{os.environ.get('SLIDEX_TRAINING_UPLOAD_PATH', '/GooglePool-Secure/Apps/slidex/training')}/{attempt_dir.name}"
+        remote_dir = f"{os.environ.get('SLIDEX_TRAINING_UPLOAD_PATH', '/training')}/{attempt_dir.name}"
         for name in ("meta.json", "trajectory.json", "bg.png", "piece.png"):
             fp = attempt_dir / name
             if not fp.exists():
