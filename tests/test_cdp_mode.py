@@ -19,10 +19,14 @@ class _FakePage:
         self.init_scripts = []
         self.handlers = {}
         self.gotos = []
+        self.evaluated = []
         self.closed = False
 
     async def add_init_script(self, script):
         self.init_scripts.append(script)
+
+    async def evaluate(self, script, *args):
+        self.evaluated.append(script)
 
     def on(self, event, handler):
         self.handlers[event] = handler
@@ -171,11 +175,19 @@ async def test_close_cdp_only_closes_owned_page_only():
 
 
 @pytest.mark.asyncio
-async def test_solve_on_existing_page_serializes_same_endpoint():
-    """0.6.21: 同一 CDP endpoint 串行——并发进入会互抢页面、互注账号 cookie。"""
+async def test_solve_on_existing_page_serializes_same_endpoint(monkeypatch):
+    """0.6.21: 同一 CDP endpoint 串行——并发进入会互抢页面、互注账号 cookie。
+
+    0.14.3：默认 busy 快速失败；排队语义需 SLIDEX_CDP_QUEUE_BUSY_WAIT>0，
+    这里 opt-in 排队验证串行性仍然成立。
+    """
     import asyncio
     import uuid
 
+    monkeypatch.setattr(
+        solver_module, "env_float",
+        lambda name, default, **kw: 5.0 if name == "SLIDEX_CDP_QUEUE_BUSY_WAIT" else default,
+    )
     solver = SliderSolver.__new__(SliderSolver)
     solver.pure_user_id = "t"
     solver._emit_step = mock.MagicMock()
@@ -183,7 +195,7 @@ async def test_solve_on_existing_page_serializes_same_endpoint():
     solver._finalize_telemetry = mock.MagicMock()
     state = {"inside": 0, "max": 0}
 
-    async def _impl(cdp, url):
+    async def _impl(cdp, url, attach_url_match=""):
         state["inside"] += 1
         state["max"] = max(state["max"], state["inside"])
         await asyncio.sleep(0.05)
@@ -205,6 +217,42 @@ async def test_solve_on_existing_page_serializes_same_endpoint():
 
 
 @pytest.mark.asyncio
+async def test_solve_on_existing_page_busy_fails_fast_by_default():
+    """0.14.3: 默认不排队——同 endpoint 并发第二个请求立即 RuntimeError（retryable）。
+
+    服务层 slider_cdp 预算 ~170s 覆盖排队，静默等待会没开拖就撞 solve_timeout。
+    """
+    import asyncio
+    import uuid
+
+    solver = SliderSolver.__new__(SliderSolver)
+    solver.pure_user_id = "t"
+    solver._emit_step = mock.MagicMock()
+    solver._emit_telemetry_event = mock.MagicMock()
+    solver._finalize_telemetry = mock.MagicMock()
+
+    release = asyncio.Event()
+
+    async def _impl(cdp, url, attach_url_match=""):
+        await release.wait()
+        return True, {"x5sec": "1"}
+
+    async def _close():
+        return None
+
+    solver._solve_on_existing_impl = _impl
+    solver._close_cdp_only = _close
+
+    ep = f"http://cdp-{uuid.uuid4().hex}:9222"
+    first = asyncio.create_task(solver.solve_on_existing_page(ep, ""))
+    await asyncio.sleep(0.02)  # 让 first 进入 impl
+    with pytest.raises(RuntimeError, match="endpoint busy"):
+        await solver.solve_on_existing_page(ep, "")
+    release.set()
+    assert await first == (True, {"x5sec": "1"})
+
+
+@pytest.mark.asyncio
 async def test_solve_on_existing_page_parallel_across_endpoints():
     """不同外部浏览器（不同 endpoint）互不阻塞。"""
     import asyncio
@@ -217,7 +265,7 @@ async def test_solve_on_existing_page_parallel_across_endpoints():
     solver._finalize_telemetry = mock.MagicMock()
     state = {"inside": 0, "max": 0}
 
-    async def _impl(cdp, url):
+    async def _impl(cdp, url, attach_url_match=""):
         state["inside"] += 1
         state["max"] = max(state["max"], state["inside"])
         await asyncio.sleep(0.05)
@@ -1055,3 +1103,94 @@ async def test_connect_existing_browser_survives_self_heal_failure(monkeypatch):
     await solver._connect_existing_browser("http://localhost:9222", "")
     assert solver.page in context.created_pages
 
+
+
+@pytest.mark.asyncio
+async def test_connect_existing_browser_attach_mode_uses_matching_page(monkeypatch):
+    """0.14.3 附着模式：URL 含 attach_url_match 的既有页上求解。
+
+    滑块与调用方表单状态绑定在同一页（z.ai 注册页），不能 new_page 导航——
+    附着页不归本实例（_cdp_owned_page=False），不导航、不注 cookie。
+    """
+    solver = _make_solver()
+    solver._verify_url = ""
+    solver.cookies_str = "unb=123"  # 若误走注入路径，fakes 会记录下来
+
+    user_page = _FakePage()
+    user_page.url = "https://chat.z.ai/auth/signup?x=1"
+    other_page = _FakePage()
+    other_page.url = "https://example.com/other"
+    context = _FakeContext(other_page)
+    context.pages = [other_page, user_page]
+    browser = _FakeBrowser(context)
+    monkeypatch.setattr(solver_module, "async_playwright", lambda: _FakePWFactory(browser))
+
+    await solver._connect_existing_browser(
+        "http://localhost:9222", "", attach_url_match="chat.z.ai"
+    )
+
+    assert solver.page is user_page  # 命中匹配页，而不是 pages[0] / 新页
+    assert solver._cdp_owned_page is False
+    assert context.created_pages == []  # 没开新标签
+    assert user_page.gotos == []  # 没导航
+    assert context.cookies_added == []  # 没注 cookie（保留调用方会话）
+    assert solver._verify_url == ""
+    # 0.14.3：附着模式同样装人工拖动录制器（evaluate 即装，init script 对
+    # 已加载页不生效）。轨迹池/训练数据全依赖这条生产链路。
+    assert any("__slidexDragRecorder" in s for s in user_page.evaluated)
+
+
+@pytest.mark.asyncio
+async def test_connect_existing_browser_attach_miss_falls_back_to_new_page(monkeypatch):
+    """匹配不到回退 new_page 导航语义，行为与旧版一致。"""
+    solver = _make_solver()
+    solver._verify_url = ""
+    context = _FakeContext(_FakePage())
+    context.pages[0].url = "https://example.com/other"
+    browser = _FakeBrowser(context)
+    monkeypatch.setattr(solver_module, "async_playwright", lambda: _FakePWFactory(browser))
+
+    await solver._connect_existing_browser(
+        "http://localhost:9222", "https://chat.z.ai/auth/signup",
+        attach_url_match="chat.z.ai",
+    )
+
+    assert solver.page in context.created_pages
+    assert solver._cdp_owned_page is True
+    assert solver.page.gotos and solver.page.gotos[0][0] == "https://chat.z.ai/auth/signup"
+
+
+@pytest.mark.asyncio
+async def test_connect_existing_browser_attach_recorder_failure_nonfatal(monkeypatch):
+    """附着页 evaluate 注录制器失败只降级（debug 日志），不阻断求解。"""
+    solver = _make_solver()
+    solver._verify_url = ""
+    user_page = _FakePage()
+    user_page.url = "https://chat.z.ai/auth/signup"
+
+    async def _boom(script, *args):
+        raise RuntimeError("evaluate blocked")
+
+    user_page.evaluate = _boom
+    context = _FakeContext(user_page)
+    browser = _FakeBrowser(context)
+    monkeypatch.setattr(solver_module, "async_playwright", lambda: _FakePWFactory(browser))
+
+    await solver._connect_existing_browser(
+        "http://localhost:9222", "", attach_url_match="chat.z.ai"
+    )
+    assert solver.page is user_page and solver._cdp_owned_page is False
+
+
+@pytest.mark.asyncio
+async def test_close_cdp_only_leaves_attached_page_open():
+    """附着页不属于本实例：close 只断连接，绝不关调用方的页面。"""
+    solver = _make_solver()
+    attached = _FakePage()
+    solver.page = attached
+    solver._cdp_owned_page = False
+    solver._playwright = None
+    solver._cdp = None
+
+    await solver._close_cdp_only()
+    assert attached.closed is False

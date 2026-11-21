@@ -102,7 +102,7 @@ async def test_solve_on_existing_impl_resets_stale_voucher():
     solver._bx_voucher = "x5sec=stale; Path=/;"
     seen = {}
 
-    async def _fake_connect(endpoint, page_url):
+    async def _fake_connect(endpoint, page_url, attach_url_match=""):
         return None
 
     async def _fake_loop(verify_url):

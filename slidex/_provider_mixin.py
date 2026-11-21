@@ -16,6 +16,15 @@ from slidex._cookies import select_cookies_for_url
 from slidex._slide_result import is_punish_slide_code
 
 
+def _training_collector():
+    """惰性取采集器单例；未启用/导入失败返回 None，求解主链路零感知。"""
+    try:
+        from slidex._training import collector, COLLECTOR_ENABLED
+        return collector if COLLECTOR_ENABLED else None
+    except Exception:
+        return None
+
+
 class ProviderSolverMixin:
     # 300（other-punish）后的重拖次数上限：等价 scratch.js verifyRefresh 循环
     PROVIDER_SLIDE_RETRIES = 3
@@ -154,6 +163,7 @@ class ProviderSolverMixin:
                     await self._call_perform_slide(
                         page, elements, travel, points, plan,
                     )
+                    self._record_training_trajectory(points, plan.archetype, travel)
                     logger.debug(f"[{self.pure_user_id}] slide performed")
 
                     result = await self._provider.get_result(page, timeout_ms=5000)
@@ -170,6 +180,7 @@ class ProviderSolverMixin:
                 # R7：透传上游拒绝码与回执语义（F001 类 → 换新会话；F015 类 → 重取图）
                 self.last_upstream_code = getattr(result, "upstream_code", None)
                 self.last_verified = getattr(result, "verified", None)
+                self._record_training_result(result, attempt)
                 if result.success:
                     logger.success(f"[{self.pure_user_id}] provider solve success! (attempt={attempt})")
                     break
@@ -344,6 +355,23 @@ class ProviderSolverMixin:
             f"[{self.pure_user_id}] gap detected at x={gap_x}px, "
             f"travel={travel}px, confidence={confidence:.2f}"
         )
+        # 训练数据采集（0.14.3）：挑战图 + gap/confidence，轨迹在拖动后由
+        # _record_training_trajectory 单独补记（fire-and-forget，不阻塞求解）
+        col = _training_collector()
+        if col is not None:
+            try:
+                self._training_attempt_id = col.record_attempt(
+                    provider=self._provider.name,
+                    solve_mode=getattr(self, "_solve_mode", ""),
+                    page_url=getattr(self, "_verify_url", "") or "",
+                    bg_bytes=bg_bytes or None,
+                    piece_bytes=piece_bytes or None,
+                    gap_x=gap_x,
+                    confidence=confidence,
+                    travel=travel,
+                )
+            except Exception as e:
+                logger.debug(f"[{self.pure_user_id}] training record failed: {e}")
         self._emit_telemetry_event(
             "distance_detected",
             distance=travel,
@@ -352,6 +380,47 @@ class ProviderSolverMixin:
             confidence=round(confidence, 4),
         )
         return travel, None
+
+    def _record_training_trajectory(self, points, archetype: str, travel: int) -> None:
+        """把本次实际拖动曲线补记进当前采集样本（失败静默，不阻塞求解）。"""
+        col = _training_collector()
+        if col is None or not getattr(self, "_training_attempt_id", None):
+            return
+        try:
+            pts = [[float(p[0]), float(p[1]) if len(p) > 1 else 0.0,
+                    float(p[2]) if len(p) > 2 else 0.0] for p in points]
+            col.record_attempt(
+                provider=self._provider.name,
+                solve_mode=getattr(self, "_solve_mode", ""),
+                page_url=getattr(self, "_verify_url", "") or "",
+                attempt_id=self._training_attempt_id,
+                trajectory=pts,
+                archetype=archetype,
+                travel=travel,
+                update=True,
+            )
+        except Exception as e:
+            logger.debug(f"[{self.pure_user_id}] training trajectory failed: {e}")
+
+    def _record_training_result(self, result, attempt: int) -> None:
+        """把判定结果补记进当前采集样本（success/slide_code/upstream_code）。"""
+        col = _training_collector()
+        if col is None or not getattr(self, "_training_attempt_id", None):
+            return
+        try:
+            col.record_attempt(
+                provider=self._provider.name,
+                solve_mode=getattr(self, "_solve_mode", ""),
+                page_url=getattr(self, "_verify_url", "") or "",
+                attempt_id=self._training_attempt_id,
+                slide_code=getattr(result, "code", None),
+                upstream_code=getattr(result, "upstream_code", None),
+                success=bool(getattr(result, "success", False)),
+                extra={"attempt": attempt, "error": getattr(result, "error", None)},
+                update=True,
+            )
+        except Exception as e:
+            logger.debug(f"[{self.pure_user_id}] training result failed: {e}")
 
     # JS 网络打点：patchright 下 page.on("console") 依赖 Runtime.enable，被刻意
     # 屏蔽（容器实测 console.log 零事件），而 page.on("response") 只能看见主进程

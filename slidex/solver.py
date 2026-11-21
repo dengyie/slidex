@@ -669,6 +669,7 @@ class SliderSolver(ProviderSolverMixin):
         self,
         cdp_endpoint: str,
         page_url: str = "",
+        attach_url_match: str = "",
     ) -> Tuple[bool, Optional[dict]]:
         """连接已有浏览器求解（CDP 模式）
 
@@ -678,21 +679,47 @@ class SliderSolver(ProviderSolverMixin):
         Args:
             cdp_endpoint: CDP WebSocket 地址，如 ws://localhost:9222/devtools/browser/xxx
             page_url: 如果提供，先导航到此 URL
+            attach_url_match: 如果提供，优先附着到 URL 含该串的既有标签页求解
+                （服务端 slider_cdp 用法：滑块长在调用方持有的页面上，不能新开
+                标签导航——表单状态会解耦）。附着页不属于本实例，solve 结束后
+                不关闭、不导航；匹配不到回退 new_page 导航语义。
 
         Returns:
             (success, cookies)
         """
-        # 同一外部浏览器串行：排队等待不占自己的看门狗预算（预算只覆盖本 solve）
+        # 同一外部浏览器串行。服务层（slider_cdp）预算只有 ~170s 且覆盖排队，
+        # 静默排队会让第二个请求还没开拖就先撞 solve_timeout——直接快速失败，
+        # retryable=true 让调用方稍后重试（库内直连调用方可设
+        # SLIDEX_CDP_QUEUE_BUSY_WAIT=1 恢复旧排队语义）。
         lock = self._cdp_solve_lock(cdp_endpoint)
         if lock.locked():
-            logger.warning(
-                f"[{self.pure_user_id}] CDP endpoint busy, queuing solve (same external browser)"
-            )
-        async with lock:
+            busy_wait = env_float("SLIDEX_CDP_QUEUE_BUSY_WAIT", 0.0, minimum=0.0)
+            if busy_wait > 0:
+                logger.warning(
+                    f"[{self.pure_user_id}] CDP endpoint busy, queuing solve "
+                    f"(wait up to {busy_wait:.0f}s, same external browser)"
+                )
+                try:
+                    await asyncio.wait_for(lock.acquire(), timeout=busy_wait)
+                except asyncio.TimeoutError:
+                    raise RuntimeError(
+                        "cdp endpoint busy: another solve is in progress"
+                    ) from None
+            else:
+                logger.warning(
+                    f"[{self.pure_user_id}] CDP endpoint busy, failing fast "
+                    "(same external browser)"
+                )
+                raise RuntimeError("cdp endpoint busy: another solve is in progress")
+        else:
+            await lock.acquire()
+        try:
             result = await await_with_budget(
-                self._solve_on_existing_impl(cdp_endpoint, page_url),
+                self._solve_on_existing_impl(cdp_endpoint, page_url, attach_url_match),
                 self.SOLVE_WATCHDOG_TIMEOUT_S,
             )
+        finally:
+            lock.release()
         if result is None:
             logger.error(
                 f"[{self.pure_user_id}] CDP solve watchdog fired after "
@@ -717,6 +744,7 @@ class SliderSolver(ProviderSolverMixin):
         self,
         cdp_endpoint: str,
         page_url: str = "",
+        attach_url_match: str = "",
     ) -> Tuple[bool, Optional[dict]]:
         self.last_fallback_used = None
         self._is_cdp_mode = True
@@ -732,7 +760,7 @@ class SliderSolver(ProviderSolverMixin):
         logger.info(f"[{self.pure_user_id}] solving on existing page "
                     f"(cdp={cdp_endpoint[:60]}, mode={self.trajectory_mode})...")
         try:
-            await self._connect_existing_browser(cdp_endpoint, page_url)
+            await self._connect_existing_browser(cdp_endpoint, page_url, attach_url_match)
             success, cookies = await self._run_solve_loop(page_url)
             if success:
                 await self._export_human_drag_recording(page_url)
@@ -1999,7 +2027,9 @@ class SliderSolver(ProviderSolverMixin):
         )
         return healed + rebuilt
 
-    async def _connect_existing_browser(self, cdp_endpoint: str, page_url: str = ""):
+    async def _connect_existing_browser(
+        self, cdp_endpoint: str, page_url: str = "", attach_url_match: str = ""
+    ):
         """连接已有浏览器(CDP 模式)— 不启动新浏览器"""
         # 连接前唤醒冻结标签会把用户的 tab 逐个切到前台(可见抖动),因此默认
         # 不做;只有显式开启 SLIDEX_CDP_PRE_ACTIVATE=1 时才主动唤醒一次。
@@ -2065,6 +2095,48 @@ class SliderSolver(ProviderSolverMixin):
         if not browser.contexts:
             raise RuntimeError(f"No contexts found on CDP endpoint: {cdp_endpoint}")
         self.context = browser.contexts[0]
+
+        # 附着模式（0.14.3）：URL 含 attach_url_match 的既有标签页上已有调用方
+        # 的会话与表单状态（如注册页滑块），直接在其上求解；页面不归本实例
+        # （_cdp_owned_page 保持 False，_close_cdp_only 绝不关它），也不导航、
+        # 不注 cookie——注入反而会覆盖调用方会话。匹配不到回退下方 new_page
+        # 导航语义，行为与旧版一致。
+        attached_page = None
+        match = (attach_url_match or "").strip()
+        if match:
+            for candidate in self.context.pages:
+                try:
+                    if match in (candidate.url or ""):
+                        attached_page = candidate
+                        break
+                except Exception:
+                    continue
+        if attached_page is not None:
+            self.page = attached_page
+            self._cdp_owned_page = False
+            logger.info(
+                f"[{self.pure_user_id}] attached to existing page (url~={match!r}), "
+                f"not owned by this instance"
+            )
+            # 附着模式也要人工拖动录制（0.14.3）：init script 对已加载页不生效，
+            # 改用 evaluate 立即安装——只加 document 级监听器，不改动页面状态。
+            # slider_cdp 是当前唯一真实生产链路，轨迹池/训练数据都依赖它。
+            try:
+                from slidex._drag import DRAG_RECORDER_JS
+                await self.page.evaluate(DRAG_RECORDER_JS)
+            except Exception as e:
+                logger.debug(f"[{self.pure_user_id}] attach drag recorder inject failed: {e}")
+            try:
+                self._cdp = await self.context.new_cdp_session(self.page)
+            except Exception:
+                self._cdp = None
+                logger.warning(f"[{self.pure_user_id}] CDP session failed (attached page)")
+            self.page.on("response", self._on_response)
+            self.page.on(
+                "close",
+                lambda: logger.warning(f"[{self.pure_user_id}] attached page closed (external browser)!"),
+            )
+            return
 
         # 专用标签页：不再复用 pages[0]——那会把用户已打开的页面导航到 punish
         # 页（原内容被顶掉），且 pages[0] 可能是被省内存模式冻结的页。solve

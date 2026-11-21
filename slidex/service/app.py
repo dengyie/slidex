@@ -67,7 +67,7 @@ from slidex._env import env_bool, env_int
 from slidex.px import PxPressSolver
 
 from . import codes
-from .handlers import GeeTestV3Handler, PxPressHandler
+from .handlers import GeeTestV3Handler, PxPressHandler, SliderCdpHandler
 from .registry import HandlerFailure, HandlerRegistry, normalize_type
 
 # 需求单 §3.2/§6：服务内部求解预算 ≤150s；留一点序列化/收尾余量
@@ -356,6 +356,7 @@ def create_app(
     registry: Optional[HandlerRegistry] = None,
     solver: Optional[Any] = None,
     geetest_solver_factory: Optional[Any] = None,
+    slider_cdp_solver_factory: Optional[Any] = None,
     task_ttl_s: int = _TASK_TTL_S,
 ) -> FastAPI:
     """构造服务。所有依赖可注入，测试零网络/零浏览器。"""
@@ -366,6 +367,7 @@ def create_app(
     handlers = [
         PxPressHandler(px_solver),
         GeeTestV3Handler(geetest_solver_factory),
+        SliderCdpHandler(slider_cdp_solver_factory),
     ]
     handler_registry = registry or HandlerRegistry(handlers)
     auth = _Auth(tuple(keys) if keys is not None else _configured_keys())
@@ -387,7 +389,7 @@ def create_app(
     app = FastAPI(
         title="slidex captcha service",
         version="1.0.0",
-        description="Self-hosted CAPTCHA solving service: PX press-token (px_press) + GeeTest v3.",
+        description="Self-hosted CAPTCHA solving service: PX press-token (px_press) + GeeTest v3 + slider CDP attach (slider_cdp).",
         lifespan=lifespan,
     )
     app.state.registry = handler_registry

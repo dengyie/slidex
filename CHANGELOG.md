@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.14.3] - 2026-11-21
+
+z.ai 注册链路接自建打码站：新增 ``slider_cdp`` 类型（CDP 附着求解）。
+
+### Added
+- **``slider_cdp`` 服务类型**（``service/handlers.py`` ``SliderCdpHandler``）：
+  payload 带 ``cdpEndpoint``（必填）+ ``attachUrlMatch`` / ``pageUrl``
+  （二选一）。连接调用方持有的外部浏览器（remote-debugging），优先附着到
+  URL 含 ``attachUrlMatch`` 的既有标签页求解——滑块与调用方表单状态绑定在
+  同一页（z.ai 注册页），不能新开标签导航；``pageUrl`` 则走旧版 new_page
+  导航语义。浏览器不属于服务端，solve 结束只断开连接/关自开页。
+- **solver 附着模式**（``solve_on_existing_page`` 新增 ``attach_url_match``）：
+  命中匹配页时 ``_cdp_owned_page`` 保持 False（``_close_cdp_only`` 绝不关
+  调用方页面）、不导航、不注 cookie（保留调用方会话）；匹配不到回退
+  new_page 导航语义。create_app 注入点：``slider_cdp_solver_factory``。
+
+### Fixed（review 修复轮，P2×2 + P3×2）
+- **CDP endpoint busy 快速失败**：同一外部浏览器并发第二个请求此前静默排队，
+  服务层 ~170s 预算覆盖排队，会没开拖就撞 solve_timeout；现默认立即
+  RuntimeError（retryable），``SLIDEX_CDP_QUEUE_BUSY_WAIT>0`` 恢复排队语义。
+- **附着模式补装人工拖动录制器**：init script 对已加载页不生效，改
+  ``page.evaluate`` 立即安装（幂等，失败仅降级）——slider_cdp 是当前唯一
+  真实生产链路，轨迹池学习闭环此前在该链路永不积累。
+- **cookiesStr 与 attachUrlMatch 显式互斥**：附着模式不注 cookie，此前收下
+  cookiesStr 会静默忽略误导调用方；现 422 拒绝（pageUrl 导航模式不受限）。
+- **``callerId`` 透传**：slider_cdp payload 可带 callerId 进入 solver
+  cookie_id，日志/遥测可按调用方归因（缺省仍 zai-cdp）。
+
+### Added（训练数据采集器）
+- **``slidex/_training.py``**（``SLIDEX_TRAINING_COLLECTOR=1`` 启用，默认关）：
+  每次挑战把 bg/piece 图、实际拖动轨迹（points）、gap/confidence/travel、
+  判定码（slide_code/upstream_code/success）按 attempt 落盘
+  ``~/.slidex/training/<attempt>/``（meta.json + 图 + trajectory.json）+
+  SQLite 索引（training.db）。三段式补记合并（图片→轨迹→结果），单目录
+  SLIDEX_TRAINING_MAX_FILES（默认 2000）按 mtime 淘汰。采集全程
+  fire-and-forget（内存队列 + 独立 worker 线程），求解主链路零感知。
+- **mango-drive 异步上传**（``SLIDEX_TRAINING_UPLOAD=1`` 默认开）：上传队列
+  与落盘 worker 解耦，OpenList mesh REST（``SLIDEX_TRAINING_UPLOAD_URL``，
+  缺省 10.144.144.3:5244，app-slidex 账号），凭据走
+  ``SLIDEX_TRAINING_UPLOAD_PASS_FILE``（env 0600 文件）；上传成功即删本地
+  原件并置 uploaded=1，失败静默重试下轮。
+- **打点接入**（``_provider_mixin.py``）：``_jigsaw_travel_and_points``
+  记录挑战图与 gap 结果；``perform_slide`` 后补记实际拖动曲线；
+  ``get_result`` 后补记判定。slider_cdp 附着模式已注入 DRAG_RECORDER_JS，
+  人类手动拖动同样入轨迹池。
+
 ## [0.14.2] - 2026-11-21
 
 production-code-quality-review 修复轮（P1×1 + P2×2 + P3×2，全量 1316 passed）。

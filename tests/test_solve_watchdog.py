@@ -68,7 +68,7 @@ async def test_solve_passes_through_impl_result():
 async def test_cdp_solve_watchdog_detaches_without_killing():
     solver = _make_solver()
 
-    async def _hung(cdp, page_url):
+    async def _hung(cdp, page_url, attach_url_match=""):
         await asyncio.sleep(5)
         return True, {}
 

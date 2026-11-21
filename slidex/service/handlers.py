@@ -20,6 +20,7 @@ from .registry import HandlerFailure
 # 需求单 §3.2：press/silent 的 type 别名（大小写不敏感，见 normalize_type）
 _PX_TYPE_ALIASES = ("px_press", "press", "pxcaptcha2", "px_captcha2", "px", "silent", "px_silent")
 _GEETEST_TYPE_ALIASES = ("geetest_v3", "geetest", "geetestv3", "gt3")
+_SLIDER_CDP_TYPE_ALIASES = ("slider_cdp",)
 
 
 class PxPressHandler:
@@ -157,6 +158,82 @@ class GeeTestV3Handler:
             raise HandlerFailure(
                 kind="geetest_failed",
                 message="geetest_v3 slider not solved",
+                retryable=True,
+                code=codes.SOLVE_FAILED,
+            )
+        return {"result": "success", "cookies": cookies or {}}
+
+
+class SliderCdpHandler:
+    """CDP 附着求解：连接调用方持有的外部浏览器（remote-debugging），
+
+    优先附着到 URL 含 ``attachUrlMatch`` 的既有标签页（滑块与调用方表单状态
+    绑定在同一页，不能新开标签导航）；否则在 ``pageUrl`` 上新开标签导航求解。
+    浏览器不属于服务端——solve 结束只断开连接/关自开页，绝不杀浏览器。
+    """
+
+    type_names: Sequence[str] = _SLIDER_CDP_TYPE_ALIASES
+
+    def __init__(self, solver_factory: Optional[Callable[[str], Any]] = None) -> None:
+        self._factory = solver_factory
+
+    def _make_solver(self, cookie_id: str, cookies_str: str) -> Any:
+        if self._factory is not None:
+            return self._factory()
+        from slidex.solver import SliderSolver
+
+        return SliderSolver(
+            cookie_id=cookie_id or "slider-cdp", provider="auto", cookies_str=cookies_str
+        )
+
+    async def solve(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        cdp_endpoint = str(
+            payload.get("cdpEndpoint") or payload.get("cdp_endpoint") or ""
+        ).strip()
+        if not cdp_endpoint:
+            raise HandlerFailure.bad_request("cdpEndpoint is required for slider_cdp")
+        attach_match = str(
+            payload.get("attachUrlMatch") or payload.get("attach_url_match") or ""
+        ).strip()
+        page_url = str(
+            payload.get("pageUrl") or payload.get("page_url") or payload.get("websiteURL") or ""
+        ).strip()
+        cookies_str = str(payload.get("cookiesStr") or payload.get("cookies_str") or "")
+        caller_id = str(payload.get("callerId") or payload.get("caller_id") or "").strip()
+        if not attach_match and not page_url:
+            raise HandlerFailure.bad_request(
+                "slider_cdp needs attachUrlMatch (attach to existing tab) or pageUrl (navigate a new tab)"
+            )
+        if attach_match and cookies_str.strip():
+            # 附着模式不注 cookie（保留调用方会话）；收下却静默忽略会误导调用方。
+            raise HandlerFailure.bad_request(
+                "cookiesStr is ignored with attachUrlMatch (attach keeps the caller's session); "
+                "drop cookiesStr or use pageUrl navigation mode"
+            )
+
+        solver: Any = None
+        try:
+            solver = self._make_solver(caller_id or "zai-cdp", cookies_str)
+            success, cookies = await solver.solve_on_existing_page(
+                cdp_endpoint, page_url, attach_url_match=attach_match
+            )
+        except Exception as exc:
+            logger.warning(f"service: slider_cdp solve error: {exc}")
+            raise HandlerFailure(
+                kind="slider_cdp_error",
+                message=str(exc),
+                retryable=True,
+                code=codes.SOLVE_FAILED,
+            ) from None
+        finally:
+            # SliderSolver.close() 在 CDP 模式走 _close_cdp_only：只断开连接、
+            # 关自开标签；附着模式连标签都不关。不调用则泄漏 playwright driver。
+            await _close_quietly(solver)
+
+        if not success:
+            raise HandlerFailure(
+                kind="slider_cdp_failed",
+                message="slider_cdp not solved",
                 retryable=True,
                 code=codes.SOLVE_FAILED,
             )

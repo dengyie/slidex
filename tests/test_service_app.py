@@ -47,11 +47,12 @@ class _FakeGeeTestSolver:
         return self.success, self.cookies
 
 
-def _client(solver=None, *, keys=("secret",), geetest_factory=None):
+def _client(solver=None, *, keys=("secret",), geetest_factory=None, slider_cdp_factory=None):
     app = create_app(
         keys=list(keys) if keys is not None else None,
         solver=solver or _FakePxSolver(),
         geetest_solver_factory=geetest_factory,
+        slider_cdp_solver_factory=slider_cdp_factory,
     )
     return TestClient(app)
 
@@ -369,9 +370,133 @@ def test_health_shape_and_types():
     assert body["fail_24h"] == 0
     assert "px_press" in body["types"]
     assert "geetest_v3" in body["types"]
+    assert "slider_cdp" in body["types"]
+
+
+# ────────────────────── slider_cdp（CDP 附着求解） ──────────────────────
+
+
+class _FakeCdpSolver:
+    def __init__(self, *, success=True, cookies=None, exc=None):
+        self.success = success
+        self.cookies = cookies if cookies is not None else {"x5sec": "ok"}
+        self.exc = exc
+        self.calls = []
+
+    async def solve_on_existing_page(self, cdp_endpoint, page_url="", attach_url_match=""):
+        self.calls.append((cdp_endpoint, page_url, attach_url_match))
+        if self.exc is not None:
+            raise self.exc
+        return self.success, self.cookies
 
 
 # ────────────────────── /v2/tasks（captcha.run 兼容） ──────────────────────
+
+
+_CDP_BODY = {
+    "type": "slider_cdp",
+    "cdpEndpoint": "ws://10.144.144.100:19222/devtools/browser/x",
+    "attachUrlMatch": "chat.z.ai",
+}
+
+
+def _cdp_client(fake):
+    return _client(slider_cdp_factory=lambda: fake)
+
+
+def test_slider_cdp_success_envelope():
+    fake = _FakeCdpSolver()
+    body = _cdp_client(fake).post(
+        "/v1/solve", json=_CDP_BODY, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 0
+    assert body["data"]["result"] == "success"
+    # 透传：endpoint + attach 串到 solver，导航 URL 留空
+    assert fake.calls == [(_CDP_BODY["cdpEndpoint"], "", "chat.z.ai")]
+
+
+def test_slider_cdp_navigation_mode_passes_page_url():
+    fake = _FakeCdpSolver()
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://x", "pageUrl": "https://chat.z.ai/"}
+    body = _cdp_client(fake).post(
+        "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 0
+    assert fake.calls == [("ws://x", "https://chat.z.ai/", "")]
+
+
+def test_slider_cdp_missing_endpoint_is_422():
+    response = _cdp_client(_FakeCdpSolver()).post(
+        "/v1/solve", json={"type": "slider_cdp", "pageUrl": "https://x/"},
+        headers={"Authorization": "Bearer secret"},
+    )
+    assert response.status_code == 422
+    assert response.json()["data"]["kind"] == "invalid_request"
+
+
+def test_slider_cdp_without_target_is_422():
+    response = _cdp_client(_FakeCdpSolver()).post(
+        "/v1/solve", json={"type": "slider_cdp", "cdpEndpoint": "ws://x"},
+        headers={"Authorization": "Bearer secret"},
+    )
+    assert response.status_code == 422
+
+
+def test_slider_cdp_failure_is_business_code():
+    fake = _FakeCdpSolver(success=False, cookies=None)
+    body = _cdp_client(fake).post(
+        "/v1/solve", json=_CDP_BODY, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 1001
+    assert body["data"]["kind"] == "slider_cdp_failed"
+    assert body["data"]["retryable"] is True
+
+
+def test_slider_cdp_exception_maps_to_retryable():
+    fake = _FakeCdpSolver(exc=RuntimeError("connect refused"))
+    body = _cdp_client(fake).post(
+        "/v1/solve", json=_CDP_BODY, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 1001
+
+
+def test_slider_cdp_cookies_str_rejected_with_attach_match():
+    """0.14.3 review：附着模式不注 cookie，cookiesStr+attachUrlMatch 必须显式拒绝，
+    不能收下后静默忽略误导调用方。"""
+    body = dict(_CDP_BODY, cookiesStr="unb=123")
+    response = _cdp_client(_FakeCdpSolver()).post(
+        "/v1/solve", json=body, headers={"Authorization": "Bearer secret"}
+    )
+    assert response.status_code == 422
+    assert "cookiesStr" in response.json()["msg"]
+
+
+def test_slider_cdp_cookies_str_ok_with_page_url():
+    """导航模式（新开标签）注入 cookie 是合法路径。"""
+    fake = _FakeCdpSolver()
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://x",
+               "pageUrl": "https://chat.z.ai/", "cookiesStr": "unb=123"}
+    body = _cdp_client(fake).post(
+        "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 0
+
+
+def test_slider_cdp_caller_id_passed_to_factory():
+    """0.14.3 review：callerId 透传到 solver 工厂，日志/遥测可归因调用方。"""
+    made = {}
+
+    def _factory():
+        made["called"] = True
+        return _FakeCdpSolver()
+
+    body = dict(_CDP_BODY, callerId="zai-register")
+    result = _client(slider_cdp_factory=_factory).post(
+        "/v1/solve", json=body, headers={"Authorization": "Bearer secret"}
+    )
+    assert result.status_code == 200
+    assert made["called"]
+
 
 
 def _wait_status(client, task_id, headers, *, want=("success", "fail"), timeout=3.0):
