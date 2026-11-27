@@ -524,3 +524,246 @@ class TestGetResultFailureShape:
         res = self._result_with_verdict(verdict=True)
         assert res.success is True
         assert res.code == 0
+
+
+# ── 折叠态（Click to start verification）────────────────────────────────────
+
+from slidex.providers.aliyun_captcha_js import _KNOB, _TRACK
+
+
+class _FakeEl:
+    def __init__(self, box=None):
+        self._box = box
+
+    async def bounding_box(self):
+        return self._box
+
+    async def get_attribute(self, name):
+        return None
+
+
+class _FakeTarget:
+    """最小 target 替身：knob 起初「存在但 hidden」，被点开后才是可见。
+
+    wait_in_targets 走 wait_for_selector（默认等可见）；折叠态先抛超时，
+    模拟真实 z.ai 页面。evaluate 收到展开 JS 后翻转为已展开。
+    """
+
+    def __init__(self, can_expand=True):
+        self.can_expand = can_expand
+        self.expanded = False
+        self.evaluated = 0
+        self.waited = []
+
+    async def wait_for_selector(self, selector, timeout=0):
+        self.waited.append(selector)
+        if selector == _KNOB and self.expanded:
+            return _FakeEl({"width": 40, "height": 40})
+        raise TimeoutError(f"waiting for {selector} to be visible")
+
+    async def query_selector(self, selector):
+        if selector == _TRACK and self.expanded:
+            return _FakeEl({"width": 300, "height": 40})
+        return None
+
+    async def evaluate(self, js):
+        self.evaluated += 1
+        if not self.can_expand:
+            return None
+        self.expanded = True
+        return "#aliyunCaptcha-captcha-left"
+
+    async def wait_for_timeout(self, ms):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_collapsed_bar_is_clicked_then_knob_found():
+    """折叠态：等可见超时后必须点开验证条，再取到 knob（2026-11-24 回归）。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    target = _FakeTarget(can_expand=True)
+    provider._challenge_scope = target  # 跳过页面遍历
+
+    elements = await provider.locate_elements(page=None)
+
+    assert target.evaluated == 1, "折叠态必须先点一次验证条"
+    assert target.expanded is True
+    assert elements.slider_btn is not None
+    assert elements.track_width_px == 260  # 轨道 300 - 滑块 40
+    assert elements.metadata["knob_width_px"] == 40
+
+
+@pytest.mark.asyncio
+async def test_expand_click_does_not_loop_forever_when_still_hidden():
+    """点开也不可见时不无限重试：只点一次，随后按原语义抛错。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    target = _FakeTarget(can_expand=False)
+    provider._challenge_scope = target
+
+    with pytest.raises(RuntimeError, match="slider knob not found"):
+        await provider.locate_elements(page=None)
+
+    assert target.evaluated == 1, "折叠兜底只点一次，不做无限循环"
+
+
+@pytest.mark.asyncio
+async def test_visible_knob_does_not_trigger_expand_click():
+    """knob 本来就可见时不点验证条，避免多余交互痕迹。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    target = _FakeTarget(can_expand=True)
+    target.expanded = True  # 一开始就可见
+    provider._challenge_scope = target
+
+    elements = await provider.locate_elements(page=None)
+
+    assert target.evaluated == 0
+    assert elements.slider_btn is not None
+
+
+# ── 抽取保真链（2026-11-24 站上退化回归）────────────────────────────────────
+# 站上实证：src 偶发不是 data: URL 时直接 el.screenshot() 会拿到合成后像素——
+# alpha 全不透明 + 尺寸随 DSF 放大（piece 3~5KB → 14~34KB），轮廓检测弃权，
+# travel 恒为 0，整轮必失败。抽取顺序必须是 dataurl → urlbytes → canvas → shot。
+
+import base64 as _b64
+
+_PNG_STUB = b"\x89PNG\r\n\x1a\n" + b"stub"
+_DATA_URL = "data:image/png;base64," + _b64.b64encode(b"fromdataurl").decode()
+
+
+class _GrabEl:
+    """图片元素替身：src / canvas / screenshot 三路行为可独立配置。"""
+
+    def __init__(self, src, *, canvas=None, shot=_PNG_STUB, natural=(34, 300)):
+        self.src = src
+        self._canvas = canvas
+        self._shot = shot
+        self._natural = natural
+        self.calls = []
+
+    async def get_attribute(self, name):
+        return self.src if name == "src" else None
+
+    async def evaluate(self, js, *args):
+        self.calls.append("evaluate")
+        if self._canvas is None:
+            raise RuntimeError("canvas tainted by cross-origin image")
+        return self._canvas
+
+    async def screenshot(self):
+        self.calls.append("screenshot")
+        return self._shot
+
+    async def bounding_box(self):
+        return {"width": 34, "height": 300}
+
+
+class _FakeResp:
+    def __init__(self, body=None, ok=True):
+        self._body, self.ok = body, ok
+
+    async def body(self):
+        return self._body
+
+
+class _FakeRequestCtx:
+    def __init__(self, resp=None, exc=None):
+        self._resp, self._exc, self.calls = resp, exc, []
+
+    async def get(self, url):
+        self.calls.append(url)
+        if self._exc:
+            raise self._exc
+        return self._resp
+
+
+class _GrabPage:
+    """只实现 extract_images 触达的两处：page.request.get 与 naturalWidth 读取。"""
+
+    def __init__(self, resp=None, exc=None):
+        self.request = _FakeRequestCtx(resp, exc)
+
+    async def evaluate(self, js, el):
+        return list(el._natural)
+
+
+def _grab_elements(bg, piece):
+    from slidex.providers import ProviderElements
+
+    return ProviderElements(slider_btn=None, slider_track=None, bg_img=bg,
+                            piece_img=piece, track_width_px=260)
+
+
+@pytest.mark.asyncio
+async def test_extract_prefers_data_url():
+    """data: URL 直解 base64：不碰网络、不截图、不走 canvas。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    bg = _GrabEl(_DATA_URL)
+    piece = _GrabEl(_DATA_URL)
+    page = _GrabPage()
+
+    out_bg, out_piece = await AliyunCaptchaJsProvider().extract_images(
+        page, _grab_elements(bg, piece))
+
+    assert out_bg == b"fromdataurl" and out_piece == b"fromdataurl"
+    assert bg.calls == [] and piece.calls == []
+    assert page.request.calls == []
+
+
+@pytest.mark.asyncio
+async def test_extract_uses_original_bytes_for_http_src():
+    """src 是 http(s) 原图时按 URL 取原始字节：alpha 完整、不吃 DSF 缩放。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    bg = _GrabEl("https://static.example/bg.png")
+    piece = _GrabEl("https://static.example/piece.png")
+    page = _GrabPage(resp=_FakeResp(b"rawpng"))
+
+    out_bg, out_piece = await AliyunCaptchaJsProvider().extract_images(
+        page, _grab_elements(bg, piece))
+
+    assert out_bg == b"rawpng" and out_piece == b"rawpng"
+    assert page.request.calls == ["https://static.example/bg.png",
+                                  "https://static.example/piece.png"]
+    assert bg.calls == [] and piece.calls == []  # 未退到 canvas/screenshot
+
+
+@pytest.mark.asyncio
+async def test_extract_falls_to_canvas_when_url_fetch_fails():
+    """取原图失败 → canvas 原像素（保 alpha），绝不先退截图。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    bg = _GrabEl("https://static.example/bg.png", canvas=_DATA_URL)
+    piece = _GrabEl("https://static.example/piece.png", canvas=_DATA_URL)
+    page = _GrabPage(exc=RuntimeError("network down"))
+
+    out_bg, out_piece = await AliyunCaptchaJsProvider().extract_images(
+        page, _grab_elements(bg, piece))
+
+    assert out_bg == b"fromdataurl" and out_piece == b"fromdataurl"
+    assert "evaluate" in bg.calls and "screenshot" not in bg.calls
+
+
+@pytest.mark.asyncio
+async def test_extract_screenshot_is_last_resort():
+    """三级保真都不可用才退截图（此时 find_gap 必须自己降级处理不透明件）。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    bg = _GrabEl("https://static.example/bg.png", canvas=None)
+    piece = _GrabEl("https://static.example/piece.png", canvas=None)
+    page = _GrabPage(exc=RuntimeError("network down"))
+    elements = _grab_elements(bg, piece)
+
+    out_bg, out_piece = await AliyunCaptchaJsProvider().extract_images(page, elements)
+
+    assert out_bg == _PNG_STUB and out_piece == _PNG_STUB
+    assert "screenshot" in bg.calls and "screenshot" in piece.calls
+    assert elements.metadata["bg_src"] == "shot"
+    assert elements.metadata["piece_src"] == "shot"

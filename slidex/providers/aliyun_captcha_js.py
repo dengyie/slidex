@@ -74,6 +74,36 @@ _TEXT_BOX = "#aliyunCaptcha-sliding-text-box"
 _SUCCESS_PAT = ("验证通过", "验证成功", "verification success", "verified")
 _FAIL_PAT = ("验证失败", "失败", "verification failed", "failed", "timed out", "再试")
 
+# 折叠态展开：z.ai 的验证条初始文案是 "Click to start verification"，
+# 点它才把 hidden 的 knob 展开成可拖滑块。返回命中的选择器（None=没点到）。
+_EXPAND_JS = """() => {
+  const sels = ['#aliyunCaptcha-captcha-left', '#aliyunCaptcha-start-icon',
+                '.aliyunCaptcha-captcha-left', '#aliyunCaptcha-captcha-body',
+                '.aliyun-captcha', '.auth-captcha-field'];
+  for (const s of sels) {
+    const e = document.querySelector(s);
+    if (e) { e.click(); return s; }
+  }
+  const leaf = [...document.querySelectorAll('div,span,button,p')]
+    .find(e => (e.textContent || '').trim() === 'Click to start verification'
+               && e.children.length === 0);
+  if (leaf) { leaf.click(); return 'text-leaf'; }
+  return null;
+}"""
+
+# 取 img 的**原始渲染像素**（含 alpha），不受 CSS 尺寸与 deviceScaleFactor 影响。
+# 跨域污染画布时 drawImage/toDataURL 抛错，返回 null 交由调用方兜底截图。
+_CANVAS_PNG_JS = """el => {
+  try {
+    const w = el.naturalWidth || el.width, h = el.naturalHeight || el.height;
+    if (!w || !h) return null;
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(el, 0, 0, w, h);
+    return c.toDataURL('image/png');
+  } catch (e) { return null; }
+}"""
+
 # 滑块判定的 aliyuncs 端点（VerifyIntelligentCaptcha）。字段名随版本漂移，
 # 多字段尽力判定；无法解析时返回 None，不阻塞 DOM/observer 兜底。
 _VERIFY_URL_PAT = ("VerifyIntelligentCaptcha", "captcha-open.aliyuncs.com", "captcha.aliyuncs.com")
@@ -282,12 +312,52 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
             return [self._challenge_scope]
         return [page]
 
+    async def _expand_collapsed_bar(self, targets) -> bool:
+        """折叠态兜底：点验证条把它展开成可拖滑块，返回是否点到了目标。
+
+        只点自家验证条节点，不触碰表单其它元素；附着模式（CDP）同样适用，
+        因为点到的是客户端的既有页面、不改导航与状态。
+        """
+        clicked = await self._click_expand(targets)
+        if not clicked:
+            return False
+        # 留一个渲染帧再让 wait_in_targets 接手（有的环境下展开有过渡动画）
+        for target in targets:
+            try:
+                await target.wait_for_timeout(600)
+                break
+            except Exception:
+                continue
+        return True
+
+    async def _click_expand(self, targets) -> bool:
+        for target in targets:
+            try:
+                hit = await target.evaluate(_EXPAND_JS)
+            except Exception as exc:  # noqa: BLE001 - 目标可能已 detach
+                logger.debug(f"expand click failed: {exc}")
+                continue
+            if hit:
+                logger.debug(f"expand click hit: {hit}")
+                return True
+        return False
+
     async def locate_elements(self, page: Page) -> ProviderElements:
         targets = self._targets(page)
         if self._challenge_scope is None:
             targets = await iter_search_targets(page)
 
         knob, used = await wait_in_targets(targets, _KNOB, timeout=10000)
+        if not knob:
+            # 2026-11-24 实测 chat.z.ai：验证条处于「Click to start verification」
+            # 折叠态时，knob 节点已在 DOM（class="slider-move initial"）但 hidden，
+            # 等可见必然超时 —— 表现为本地库 24 次轮询全 hidden、附着模式同样
+            # slider_not_found，整条注册链空转到超时。故先点开验证条再等一次。
+            if await self._expand_collapsed_bar(targets):
+                logger.info(
+                    "aliyunCaptcha bar was collapsed (click-to-start) -> clicked, re-waiting knob"
+                )
+                knob, used = await wait_in_targets(targets, _KNOB, timeout=8000)
         if not knob:
             raise RuntimeError("aliyunCaptcha slider knob not found")
         scope_targets = [used] if used is not None else targets
@@ -325,6 +395,14 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
 
         data:URL 优先（原尺寸、带 alpha——双检测器的前提）；截图兜底会丢
         alpha，find_gap 自行回落经典模板匹配（近似语义）。
+
+        2026-11-24 站上实证：`src` 偶发不是 data: URL 时直接落到
+        `el.screenshot()`，截的是**合成后**的像素——alpha 全不透明、且尺寸随
+        deviceScaleFactor 放大（piece 3~5KB → 14~34KB，bg 15万 → 27万字节），
+        轮廓检测直接弃权 → `gap x=0, travel=0` → 整轮必失败。故补两级保真兜底：
+        先按 URL 取原始字节（HTTP 缓存原图，alpha 完整），再退 canvas
+        `drawImage`+`toDataURL`（浏览器侧原像素，不吃 CSS 尺寸/DSF）。
+        每张图的来源写进 metadata（`{key}_src`），下轮失败可直接定位退化点。
         """
         meta = elements.metadata
 
@@ -333,16 +411,44 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 return None
             src = await el.get_attribute("src")
             data = None
+            origin = None
             if src and src.startswith("data:image"):
                 try:
                     data = base64.b64decode(src.split(",", 1)[1])
+                    origin = "dataurl"
+                except Exception:
+                    data = None
+            if data is None and src and src.startswith(("http://", "https://")):
+                # 原图二进制：PNG 自带 alpha，且不随页面缩放/DSF 变形
+                try:
+                    resp = await page.request.get(src)
+                    if resp.ok:
+                        body = await resp.body()
+                        if body:
+                            data = body
+                            origin = "urlbytes"
+                except Exception:
+                    data = None
+            if data is None:
+                # canvas 取渲染前像素（含 alpha）；跨域污染时会抛错 → 继续兜底
+                try:
+                    durl = await el.evaluate(_CANVAS_PNG_JS)
+                    if isinstance(durl, str) and durl.startswith("data:image"):
+                        data = base64.b64decode(durl.split(",", 1)[1])
+                        origin = "canvas"
                 except Exception:
                     data = None
             if data is None:
                 try:
                     data = await el.screenshot()
+                    origin = "shot"
                 except Exception:
                     return None
+            meta[f"{key}_src"] = origin
+            logger.info("%s image source=%s bytes=%d", key, origin, len(data))
+            if origin == "shot":
+                logger.warning("%s extract fell back to element screenshot "
+                               "(alpha lost / DSF-scaled) — gap detection may degrade", key)
             try:
                 box = await el.bounding_box()
                 natural = await page.evaluate("el => [el.naturalWidth, el.naturalHeight]", el)
