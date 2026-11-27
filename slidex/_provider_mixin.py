@@ -1,7 +1,7 @@
 """Provider-aware SliderSolver integration layer"""
 
 import inspect
-from typing import Optional, Tuple, Dict
+from typing import Any, Optional, Tuple, Dict
 import random
 
 from loguru import logger
@@ -16,11 +16,14 @@ from slidex._cookies import select_cookies_for_url
 from slidex._slide_result import is_punish_slide_code
 
 
-def _image_memory():
-    """惰性取图像记忆库单例；未启用/导入失败返回 None，求解主链路零感知。"""
+def _image_memory(config: Any = None):
+    """惰性取图像记忆库单例；未启用/导入失败返回 None，求解主链路零感知。
+
+    config 传 SlidexConfig 时字段优先于 env（0.15.1 接线）；None 则 env 直读。
+    """
     try:
         from slidex._image_memory import get_image_memory_store
-        return get_image_memory_store()
+        return get_image_memory_store(config)
     except Exception:
         return None
 
@@ -130,6 +133,12 @@ class ProviderSolverMixin:
                 # scale 型（nc.js"拖到最右边"）没有缺口：travel=轨道满行程，
                 # 图像匹配出的"缺口"是背景纹理伪匹配（生产实测恒 87px/conf 0.31）
                 slider_type = (elements.metadata or {}).get("slider_type")
+                # 图像记忆库状态按 attempt 重置（0.15.1 review P1）：scale 型
+                # 不经过 _jigsaw_travel_and_points，若上一 attempt 是拼图且留下
+                # 命中，这里不清掉会把错图手势套到 scale 滑块上、成功时错记。
+                self._image_memory_hit = None
+                self._last_memory_gap_x = None
+                self._last_challenge_images = (None, None)
                 if slider_type == "scale":
                     btn_box = await elements.slider_btn.bounding_box()
                     track_box = await elements.slider_track.bounding_box()
@@ -360,10 +369,11 @@ class ProviderSolverMixin:
         # 命中信息暂存 self._image_memory_hit，手势复用在 session.next 处消费。
         self._image_memory_hit = None
         self._last_challenge_images = (bg_bytes or None, piece_bytes or None)
-        mem = _image_memory()
+        mem = _image_memory(getattr(self, "_config", None))
         if mem is not None and bg_bytes:
             hit = mem.lookup(bg_bytes, piece_bytes,
-                             track_width_px=getattr(elements, "track_width_px", None))
+                             track_width_px=getattr(elements, "track_width_px", None),
+                             provider=self._provider.name)
             if hit is not None:
                 self._image_memory_hit = hit
                 gap_x = int(round(hit.gap_x))
@@ -450,7 +460,9 @@ class ProviderSolverMixin:
             hit.reuse_gesture = False
             return None
         rec_travel = float(hit.travel or 0.0)
-        if rec_travel <= 0 or abs(float(travel) - rec_travel) / max(rec_travel, 1.0) > 0.10:
+        # 容差分母用 target（与 scale_recorded_points/_trajectory_pool 的
+        # ratio 语义一致：ratio = |rec-target|/target）。
+        if rec_travel <= 0 or abs(float(travel) - rec_travel) / max(float(travel), 1.0) > 0.10:
             logger.debug(
                 f"[{self.pure_user_id}] image memory travel drift "
                 f"({travel:.0f} vs {rec_travel:.0f}), gesture fallback to session"
@@ -490,7 +502,7 @@ class ProviderSolverMixin:
         hit = getattr(self, "_image_memory_hit", None)
         if hit is None:
             return
-        mem = _image_memory()
+        mem = _image_memory(getattr(self, "_config", None))
         if mem is None:
             return
         try:
@@ -503,7 +515,7 @@ class ProviderSolverMixin:
         bg_bytes, piece_bytes = getattr(self, "_last_challenge_images", (None, None))
         if not bg_bytes or not piece_bytes:
             return
-        mem = _image_memory()
+        mem = _image_memory(getattr(self, "_config", None))
         if mem is None:
             return
         try:

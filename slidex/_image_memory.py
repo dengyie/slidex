@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import time
@@ -37,6 +38,8 @@ from loguru import logger
 # 命中复用连续失败 N 次后，手势降级为只复用缺口（图同但缺口检测同值也可能
 # 是巧合——风控侧变化导致的失败会污染手势，降级止损）。
 MAX_CONSEC_FAILS = 3
+
+_SCHEMA_VERSION = 1
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS image_solutions (
@@ -65,6 +68,12 @@ CREATE INDEX IF NOT EXISTS idx_image_solutions_bg
 ON image_solutions(bg_hash)
 """
 
+# 淘汰上限（0.15.1）：表无界增长会让 lookup 全表扫描随行数线性变慢，与
+# _training._MAX_FILES / 轨迹池 max_per_cookie 同一治理纪律。超限时按
+# created_at 淘汰最旧**未验证**行（success_count=0 的行还没有复用价值，
+# 已验证行是记忆库的资产，最后才动）。
+_MAX_ROWS = 5000
+
 
 # ── 指纹 ──────────────────────────────────────────────────────
 
@@ -77,7 +86,7 @@ def dhash64(img_bytes: bytes) -> Optional[str]:
     try:
         arr = np.frombuffer(img_bytes, np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
+        if img is None or img.size == 0:
             return None
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         resized = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
@@ -142,25 +151,79 @@ class ImageMemoryStore:
 
     # ── 连接 ──────────────────────────────────────────────
     def _connect(self) -> sqlite3.Connection:
+        parent = os.path.dirname(self.db_path)
+        if parent:
+            # 自定义 db 路径的父目录不存在时 sqlite3.connect 会直接抛——
+            # 上层静默吞掉后功能表现为"永久关闭"且无日志可查（review 0.15.1）。
+            os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=3.0)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=3000")
-        conn.execute(_SCHEMA)
+        self._migrate(conn)
         conn.execute(_INDEX)
         conn.commit()
         return conn
 
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """schema 版本迁移：CREATE IF NOT EXISTS 不会给存量表加列，首次改
+        schema 必须走这里（否则线上库静默缺列、所有 SQL 报错、功能全灭）。
+        升级方式：_SCHEMA_VERSION +1，并在下面按旧版本号补 ALTER。"""
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if version == _SCHEMA_VERSION:
+            return
+        conn.execute(_SCHEMA)
+        if version < 1:
+            # v1 基线：无存量旧库需要补列（1.0 前的库由 CREATE 覆盖或空表）。
+            pass
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+    def _evict_overflow(self, conn: sqlite3.Connection) -> None:
+        """行数超 _MAX_ROWS 时淘汰最旧未验证行，不够再动已验证行。"""
+        try:
+            total = int(conn.execute("SELECT COUNT(*) FROM image_solutions").fetchone()[0])
+            if total < _MAX_ROWS:
+                return
+            excess = total - _MAX_ROWS + 1
+            conn.execute(
+                """
+                DELETE FROM image_solutions WHERE id IN (
+                    SELECT id FROM image_solutions
+                    WHERE success_count = 0
+                    ORDER BY created_at ASC LIMIT ?
+                )
+                """,
+                (excess,),
+            )
+            still = int(conn.execute("SELECT COUNT(*) FROM image_solutions").fetchone()[0])
+            if still >= _MAX_ROWS:
+                conn.execute(
+                    """
+                    DELETE FROM image_solutions WHERE id IN (
+                        SELECT id FROM image_solutions
+                        ORDER BY created_at ASC LIMIT ?
+                    )
+                    """,
+                    (still - _MAX_ROWS + 1,),
+                )
+        except Exception as e:
+            logger.debug(f"[ImageMemory] evict failed: {e}")
+
     # ── 查询 ──────────────────────────────────────────────
     def lookup(self, bg_bytes: bytes, piece_bytes: bytes,
-               track_width_px: Optional[float] = None) -> Optional[ImageMemoryHit]:
-        """查同图已验证解。精确 (bg,piece) 命中返回缺口+手势；仅模糊命中只缺口。
+               track_width_px: Optional[float] = None,
+               provider: Optional[str] = None) -> Optional[ImageMemoryHit]:
+        """查同图已验证解。指纹都在阈值内命中；piece 精确一致才复用手势。
 
-        指纹匹配分两级：先按 bg_hash 精确 SQL 快路径；未命中再全表扫描按汉明
-        距离兜底（JPEG 重编码 / 轻微缩放会让 dHash 漂 1~4 bit，生产里同图不同
-        次抽取的字节几乎不会逐位相同）。可复用手势的门槛：piece 精确一致
-        （手势与拼图缺口位置强耦合，模糊 piece 只配给缺口）、success_count > 0
-        且 consec_fails < MAX_CONSEC_FAILS。同 bg 多条时按（bg 距离小 > piece
-        距离小 > success_count 多 > last_used 新）选。
+        指纹匹配：全表候选按汉明距离兜底（JPEG 重编码 / 轻微缩放会让 dHash
+        漂 1~4 bit，生产里同图不同次抽取的字节几乎不会逐位相同）。可复用
+        手势的门槛：piece 精确一致（手势与拼图缺口位置强耦合）、success_count
+        > 0 且 consec_fails < MAX_CONSEC_FAILS。同图多条时按（bg 距离小 >
+        piece 距离小 > 同 provider 优先 > success_count 多 > last_used 新）选。
+
+        provider 过滤：不同厂商的挑战图可能撞哈希（裁剪素材同源），而缺口
+        坐标/手势语义互不通用——给了 provider 就只在该厂商的行内匹配
+        （0.15.1 review P3；存量行 provider 为 NULL 时不淘汰，保持可命中）。
         """
         try:
             bg_hash = dhash64(bg_bytes)
@@ -184,20 +247,22 @@ class ImageMemoryStore:
                 return None
 
             def _key(row: Tuple) -> Tuple:
-                (_id, bh, ph, *_rest) = row
+                (bh, ph, gap_x, prov, *_rest) = (row[1], row[2], row[3], row[9])
                 return (
                     hamming_hex(bh, bg_hash),
                     hamming_hex(ph, piece_hash),
+                    0 if (provider and prov == provider) else 1,
                     -int(row[10] or 0),
                     -(row[12] or 0.0),
                 )
 
             # 只保留距离都在阈值内的候选（bg 与 piece 同阈值；bit 全错的记录
-            # 不是同图，留给精确键之外的新条目）。
+            # 不是同图，留给精确键之外的新条目）。provider 过滤同理。
             candidates = [
                 r for r in rows
                 if hamming_hex(r[1], bg_hash) <= self.hamming_threshold
                 and hamming_hex(r[2], piece_hash) <= self.hamming_threshold
+                and (not provider or not r[9] or r[9] == provider)
             ]
             if not candidates:
                 return None
@@ -248,15 +313,40 @@ class ImageMemoryStore:
                        provider: Optional[str] = None,
                        confidence: Optional[float] = None,
                        track_width_px: Optional[float] = None) -> Optional[int]:
-        """记录一次成功解（upsert：同指纹同缺口则刷新手势与计数）。返回 hit_id。"""
+        """记录一次成功解（upsert：同指纹同缺口则刷新手势与计数）。返回 hit_id。
+
+        NaN/Inf 设防（0.15.1 review P1，与 _trajectory_pool 同纪律）：gap_x
+        非有限值入库后 UNIQUE(gap_x) 冲突判定退化为逐行必不等（NaN != NaN），
+        同图同缺口会无限堆积行；points 坐标非有限值会在回放重标定时产生
+        NaN 路径点。一律拒绝入伙。
+        """
         try:
             bg_hash = dhash64(bg_bytes)
             if not bg_hash:
                 return None
             piece_hash = dhash64(piece_bytes) or ""
+            try:
+                gap_x_f = float(gap_x)
+                travel_f = float(travel)
+            except (TypeError, ValueError):
+                return None
+            if not (math.isfinite(gap_x_f) and math.isfinite(travel_f)):
+                logger.warning(f"[ImageMemory] reject non-finite gap_x/travel: {gap_x!r}/{travel!r}")
+                return None
+            rows = None
+            if points:
+                try:
+                    rows = [[float(p[0]), float(p[1]) if len(p) > 1 else 0.0,
+                             float(p[2]) if len(p) > 2 else 0.0] for p in points]
+                    if not all(math.isfinite(v) for row in rows for v in row):
+                        raise ValueError("non-finite coordinate")
+                except (TypeError, ValueError, IndexError) as e:
+                    logger.warning(f"[ImageMemory] reject invalid gesture points: {e}")
+                    rows = None
             now = time.time()
             conn = self._connect()
             try:
+                self._evict_overflow(conn)
                 cur = conn.execute(
                     """
                     INSERT INTO image_solutions
@@ -274,22 +364,24 @@ class ImageMemoryStore:
                         last_success = excluded.last_success,
                         confidence = COALESCE(excluded.confidence, confidence)
                     """,
-                    (bg_hash, piece_hash, float(gap_x), confidence, float(travel),
+                    (bg_hash, piece_hash, gap_x_f, confidence, travel_f,
                      track_width_px,
-                     json.dumps(points) if points else None,
+                     json.dumps(rows) if rows else None,
                      archetype, provider, now, now, now),
                 )
                 conn.commit()
                 hit_id = int(cur.lastrowid or 0)
                 if not hit_id:
+                    # upsert 走 DO UPDATE 分支时 lastrowid 是陈旧值/0（sqlite
+                    # 语义），按唯一键回查真实行 id。
                     row = conn.execute(
                         "SELECT id FROM image_solutions WHERE bg_hash=? AND piece_hash=? AND gap_x=?",
-                        (bg_hash, piece_hash, float(gap_x)),
+                        (bg_hash, piece_hash, gap_x_f),
                     ).fetchone()
                     hit_id = int(row[0]) if row else 0
                 logger.info(
-                    f"[ImageMemory] recorded success id={hit_id} gap_x={float(gap_x):.0f} "
-                    f"travel={float(travel):.0f} pts={len(points or [])}"
+                    f"[ImageMemory] recorded success id={hit_id} gap_x={gap_x_f:.0f} "
+                    f"travel={travel_f:.0f} pts={len(rows or [])}"
                 )
                 return hit_id or None
             finally:
@@ -365,18 +457,40 @@ _STORE: Optional[ImageMemoryStore] = None
 _STORE_INITED = False
 
 
-def get_image_memory_store() -> Optional[ImageMemoryStore]:
-    """按 env 惰性构造单例；SLIDEX_IMAGE_MEMORY_ENABLED=0 时返回 None。"""
+def get_image_memory_store(config: Any = None) -> Optional[ImageMemoryStore]:
+    """按 config/env 惰性构造单例；关闭时返回 None（进程级只决定一次）。
+
+    配置来源优先级（0.15.1 接线，消除 config.py 字段死路径——0.11.0 轨迹池
+    教训：旋钮暴露了但构造方从不消费，线上设了 env 也不生效）：
+    1. 显式传入的 SlidexConfig（solver/api 已有 from_env 的实例）
+    2. env 直读（独立运行 / 测试 monkeypatch 场景，行为与 0.15.0 一致）
+    config 存在时其字段优先；字段为默认值即视为"未设置"再落 env，因此
+    SLIDEX_IMAGE_MEMORY_* env 在两种形态下都有效。
+    """
     global _STORE, _STORE_INITED
     if _STORE_INITED:
         return _STORE
     _STORE_INITED = True
     from slidex._env import env_bool, parse_int
-    if not env_bool("SLIDEX_IMAGE_MEMORY_ENABLED", True):
-        logger.info("[ImageMemory] disabled (SLIDEX_IMAGE_MEMORY_ENABLED=0)")
-        return None
+    enabled = env_bool("SLIDEX_IMAGE_MEMORY_ENABLED", True)
     db_path = os.environ.get("SLIDEX_IMAGE_MEMORY_DB") or None
     threshold = parse_int(os.environ.get("SLIDEX_IMAGE_MEMORY_HAMMING", ""), 6)
+    if config is not None:
+        cfg_enabled = getattr(config, "image_memory_enabled", None)
+        if cfg_enabled is not None:
+            enabled = bool(cfg_enabled)
+        cfg_db = getattr(config, "image_memory_db", None)
+        if cfg_db:
+            db_path = cfg_db
+        cfg_threshold = getattr(config, "image_memory_hamming", None)
+        try:
+            if cfg_threshold is not None and int(cfg_threshold) >= 0:
+                threshold = int(cfg_threshold)
+        except (TypeError, ValueError):
+            pass
+    if not enabled:
+        logger.info("[ImageMemory] disabled (config/env knob)")
+        return None
     _STORE = ImageMemoryStore(db_path=db_path, hamming_threshold=threshold)
     logger.debug(f"[ImageMemory] store ready at {_STORE.db_path}")
     return _STORE

@@ -6,10 +6,11 @@
 
 ### Added
 - **`slidex/_image_memory.py`**（新模块）: `ImageMemoryStore` — bg/piece 双 dHash 64bit 指纹 +
-  SQLite（`~/.slidex/image_memory.db`，WAL，零新依赖）。命中分级：精确
-  `(bg_hash, piece_hash)` → 复用缺口 + 手势骨架；仅 bg 命中（piece 汉明距离超阈值）→
-  只复用缺口，手势仍走 GestureSession。`success_count>0` 才可供复用；命中复用连续失败
-  3 次自动降级为只给缺口，复用成功即清零。全部读写 try-except 静默降级，绝不影响求解。
+  SQLite（`~/.slidex/image_memory.db`，WAL，零新依赖）。命中判定：bg 与 piece 汉明距离
+  **均 ≤ 阈值**（默认 6/64）才命中——距离全 0 的精确对复用缺口 + 手势骨架，模糊对
+  （≤ 阈值但非 0）只复用缺口，手势仍走 GestureSession；任一哈希超阈值即未命中。
+  `success_count>0` 才可供复用；命中复用连续失败 3 次自动降级为只给缺口，复用成功即清零。
+  全部读写 try-except 静默降级，绝不影响求解。
 - **手势复用个体化**（`_provider_mixin._memory_gesture_plan`）: 库内成功点列经
   `scale_recorded_points` 重标定 + `apply_replay_noise`（R8 时间缩放 + AR(1) 路径噪声）
   后以 `archetype="image_memory"` 回放——与真人录制回放同构，绝不逐字节重放（重复样本
@@ -21,8 +22,10 @@
   `SLIDEX_IMAGE_MEMORY_DB` / `SLIDEX_IMAGE_MEMORY_HAMMING`（默认 6）。关闭时零开销。
 
 ### Tests
-- 新增 `tests/test_image_memory.py` 16 例：指纹重编码稳定性、精确/模糊命中、
-  降级恢复、LRU touch、upsert 幂等、track_width 出界守卫、坏 JSON 容错、env 开关。
+- 新增 `tests/test_image_memory.py` 26 例：指纹重编码稳定性、精确/模糊命中、
+  降级恢复、LRU touch、upsert 幂等、track_width 出界守卫、坏 JSON 容错、env 开关、
+  provider 过滤、NaN/Inf 拒写、迁移保留数据、淘汰上限、mixin 集成（陈旧 hit
+  重置 / travel 漂移回落 / 终点重标定 / 成功落库）。
   全量 1358 passed / 19 skipped。
 
 ## [0.14.5] - 2026-11-24
