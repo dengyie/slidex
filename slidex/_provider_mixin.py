@@ -16,6 +16,15 @@ from slidex._cookies import select_cookies_for_url
 from slidex._slide_result import is_punish_slide_code
 
 
+def _image_memory():
+    """惰性取图像记忆库单例；未启用/导入失败返回 None，求解主链路零感知。"""
+    try:
+        from slidex._image_memory import get_image_memory_store
+        return get_image_memory_store()
+    except Exception:
+        return None
+
+
 def _training_collector():
     """惰性取采集器单例；未启用/导入失败返回 None，求解主链路零感知。"""
     try:
@@ -148,7 +157,9 @@ class ProviderSolverMixin:
                     logger.warning(f"[{self.pure_user_id}] cannot determine travel (travel={travel})")
                     return False, None
 
-                plan = session.next(float(travel), last_code)
+                plan = self._memory_gesture_plan(session, float(travel), last_code)
+                if plan is None:
+                    plan = session.next(float(travel), last_code)
                 if plan is None:
                     logger.warning(f"[{self.pure_user_id}] gesture session exhausted (attempt {attempt})")
                     break
@@ -181,6 +192,14 @@ class ProviderSolverMixin:
                 self.last_upstream_code = getattr(result, "upstream_code", None)
                 self.last_verified = getattr(result, "verified", None)
                 self._record_training_result(result, attempt)
+                # 图像记忆库记账（0.15.0）：命中复用的成败走降级控制；首次成功
+                # 落 (指纹, 缺口, 手势)。失败清暂存，避免下次 attempt 误记旧图。
+                if getattr(self, "_image_memory_hit", None) is not None:
+                    self._record_memory_reuse_result(result)
+                elif result.success:
+                    self._record_memory_success(points, plan.archetype, travel)
+                if not result.success:
+                    self._last_memory_gap_x = None
                 if result.success:
                     logger.success(f"[{self.pure_user_id}] provider solve success! (attempt={attempt})")
                     break
@@ -337,6 +356,34 @@ class ProviderSolverMixin:
         bg_bytes, piece_bytes = await self._provider.extract_images(page, elements)
         logger.debug(f"[{self.pure_user_id}] images extracted, bg={len(bg_bytes)} bytes, piece={len(piece_bytes)} bytes")
 
+        # 2.5 图像记忆库查询（0.15.0）：同图已验证过 → 跳过检测直接用缺口。
+        # 命中信息暂存 self._image_memory_hit，手势复用在 session.next 处消费。
+        self._image_memory_hit = None
+        self._last_challenge_images = (bg_bytes or None, piece_bytes or None)
+        mem = _image_memory()
+        if mem is not None and bg_bytes:
+            hit = mem.lookup(bg_bytes, piece_bytes,
+                             track_width_px=getattr(elements, "track_width_px", None))
+            if hit is not None:
+                self._image_memory_hit = hit
+                gap_x = int(round(hit.gap_x))
+                confidence = hit.confidence or 1.0
+                travel = int(clamp_travel(gap_x, elements.track_width_px))
+                self._last_memory_gap_x = gap_x
+                logger.info(
+                    f"[{self.pure_user_id}] image memory hit: gap_x={gap_x}px "
+                    f"travel={travel}px reuse_gesture={hit.reuse_gesture} "
+                    f"(skip gap detection)"
+                )
+                self._emit_telemetry_event(
+                    "image_memory_hit",
+                    hit_id=hit.hit_id,
+                    gap_x=gap_x,
+                    travel=travel,
+                    reuse_gesture=hit.reuse_gesture,
+                )
+                return travel, None
+
         # 3. 图像匹配
         try:
             gap_x, confidence = await self._provider.find_gap(bg_bytes, piece_bytes)
@@ -351,6 +398,7 @@ class ProviderSolverMixin:
             return None, None
 
         travel = int(clamp_travel(gap_x, elements.track_width_px))
+        self._last_memory_gap_x = gap_x
         logger.info(
             f"[{self.pure_user_id}] gap detected at x={gap_x}px, "
             f"travel={travel}px, confidence={confidence:.2f}"
@@ -380,6 +428,101 @@ class ProviderSolverMixin:
             confidence=round(confidence, 4),
         )
         return travel, None
+
+    def _memory_gesture_plan(self, session: GestureSession, travel: float,
+                             last_code: Optional[int]):
+        """图像记忆命中且有手势 → 构造 image_memory GesturePlan（0.15.0）。
+
+        复用语义（与真人录制回放同构）：库里的成功点列经 scale_recorded_points
+        重标定到本次 travel + apply_replay_noise 个体化（时间缩放 + AR(1) 路径
+        噪声），绝不逐字节重放。命中手势已用完（-2/-300 显式拒绝）或本次
+        travel 与记录 travel 偏差超 10% 时，回落 GestureSession 正常选家族。
+        """
+        hit = getattr(self, "_image_memory_hit", None)
+        if hit is None or not hit.reuse_gesture or not hit.gesture_points:
+            return None
+        # 上游显式拒绝（-2）或判罚（300）：不再信任命中手势，降回家族轮换
+        if last_code is not None and last_code != -1:
+            logger.info(
+                f"[{self.pure_user_id}] image memory gesture retired this solve "
+                f"(last_code={last_code})"
+            )
+            hit.reuse_gesture = False
+            return None
+        rec_travel = float(hit.travel or 0.0)
+        if rec_travel <= 0 or abs(float(travel) - rec_travel) / max(rec_travel, 1.0) > 0.10:
+            logger.debug(
+                f"[{self.pure_user_id}] image memory travel drift "
+                f"({travel:.0f} vs {rec_travel:.0f}), gesture fallback to session"
+            )
+            return None
+        try:
+            from slidex._slide_geometry import scale_recorded_points
+            from slidex._humanize import apply_replay_noise
+            scaled = scale_recorded_points(
+                hit.gesture_points, rec_travel, float(travel), tolerance=0.10
+            )
+            if not scaled:
+                return None
+            scaled = apply_replay_noise(
+                [[float(p[0]), float(p[1]), float(p[2])] for p in scaled],
+                float(travel),
+            )
+            from slidex._gestures import GesturePlan
+            plan = GesturePlan(
+                archetype="image_memory",
+                points=scaled,
+                extra_overshoot=False,
+                end_hold_scale=1.0,
+                source_file=f"image_memory:{hit.hit_id}",
+            )
+            logger.info(
+                f"[{self.pure_user_id}] image memory gesture replay "
+                f"(hit={hit.hit_id}, {len(scaled)} pts)"
+            )
+            return plan
+        except Exception as e:
+            logger.debug(f"[{self.pure_user_id}] image memory gesture failed: {e}")
+            return None
+
+    def _record_memory_reuse_result(self, result) -> None:
+        """命中复用的成败记账（降级控制的输入，fire-and-forget）。"""
+        hit = getattr(self, "_image_memory_hit", None)
+        if hit is None:
+            return
+        mem = _image_memory()
+        if mem is None:
+            return
+        try:
+            mem.record_reuse_result(hit.hit_id, bool(getattr(result, "success", False)))
+        except Exception as e:
+            logger.debug(f"[{self.pure_user_id}] memory reuse result failed: {e}")
+
+    def _record_memory_success(self, points, archetype: str, travel: int) -> None:
+        """求解成功且非命中复用 → 把 (图指纹, 缺口, 手势) 落记忆库。"""
+        bg_bytes, piece_bytes = getattr(self, "_last_challenge_images", (None, None))
+        if not bg_bytes or not piece_bytes:
+            return
+        mem = _image_memory()
+        if mem is None:
+            return
+        try:
+            gap_x = getattr(self, "_last_memory_gap_x", None)
+            if gap_x is None:
+                return
+            pts = [[float(p[0]), float(p[1]) if len(p) > 1 else 0.0,
+                    float(p[2]) if len(p) > 2 else 0.0] for p in points]
+            mem.record_success(
+                bg_bytes=bg_bytes,
+                piece_bytes=piece_bytes,
+                gap_x=float(gap_x),
+                travel=float(travel),
+                points=pts,
+                archetype=archetype,
+                provider=getattr(self._provider, "name", None),
+            )
+        except Exception as e:
+            logger.debug(f"[{self.pure_user_id}] memory success record failed: {e}")
 
     def _record_training_trajectory(self, points, archetype: str, travel: int) -> None:
         """把本次实际拖动曲线补记进当前采集样本（失败静默，不阻塞求解）。"""

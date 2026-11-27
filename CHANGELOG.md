@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.15.0] - 2026-11-28
+
+图像指纹记忆库：同一张挑战图再次出现时，直接复用已验证的缺口位置与成功手势，不再重新检测、重新生成。
+
+### Added
+- **`slidex/_image_memory.py`**（新模块）: `ImageMemoryStore` — bg/piece 双 dHash 64bit 指纹 +
+  SQLite（`~/.slidex/image_memory.db`，WAL，零新依赖）。命中分级：精确
+  `(bg_hash, piece_hash)` → 复用缺口 + 手势骨架；仅 bg 命中（piece 汉明距离超阈值）→
+  只复用缺口，手势仍走 GestureSession。`success_count>0` 才可供复用；命中复用连续失败
+  3 次自动降级为只给缺口，复用成功即清零。全部读写 try-except 静默降级，绝不影响求解。
+- **手势复用个体化**（`_provider_mixin._memory_gesture_plan`）: 库内成功点列经
+  `scale_recorded_points` 重标定 + `apply_replay_noise`（R8 时间缩放 + AR(1) 路径噪声）
+  后以 `archetype="image_memory"` 回放——与真人录制回放同构，绝不逐字节重放（重复样本
+  会被风控记指纹）。上游显式拒绝（-2/300）或 travel 偏差 >10% 时回落家族轮换。
+- **集成点**（`_provider_mixin.py`）: `_jigsaw_travel_and_points` 提图后先查库，命中跳过
+  `find_gap`（telemetry 事件 `image_memory_hit`）；首次求解成功把 (指纹, 缺口, 手势)
+  落库；命中复用的成败经 `record_reuse_result` 记账驱动降级。
+- **配置**（`config.py`）: `SLIDEX_IMAGE_MEMORY_ENABLED`（默认开）/
+  `SLIDEX_IMAGE_MEMORY_DB` / `SLIDEX_IMAGE_MEMORY_HAMMING`（默认 6）。关闭时零开销。
+
+### Tests
+- 新增 `tests/test_image_memory.py` 16 例：指纹重编码稳定性、精确/模糊命中、
+  降级恢复、LRU touch、upsert 幂等、track_width 出界守卫、坏 JSON 容错、env 开关。
+  全量 1358 passed / 19 skipped。
+
+## [0.14.5] - 2026-11-24
+
+修复 `slider_cdp` 附着模式下拼图/背景抽取偶发退化成元素截图、导致 `travel=0` 必然失败的问题。
+
+### Fixed
+- **抽取保真链四级兜底**(``providers/aliyun_captcha_js.py``):
+  旧逻辑 `src` 不是 `data:` URL 时直接 `el.screenshot()`,截的是**合成后**像素——
+  alpha 全不透明(轮廓检测弃权)、尺寸随 deviceScaleFactor 放大
+  (站上实证 piece 3~5KB → 14~34KB,bg 15 万 → 27 万字节),
+  最终 `gap x=0, travel=0` → ``cannot determine travel``,整轮必失败。
+  现按 **data URL → 原图 URL 二进制(page.request.get,保留 alpha)→ canvas
+  drawImage+toDataURL(浏览器侧原像素,不吃 CSS 尺寸/DSF)→ 元素截图** 依次降级,
+  并把每张图的实际来源写进 ``metadata[{key}_src]``、截图兜底时打 WARNING。
+
+### Tests
+- 新增 4 例抽取链回归(``tests/test_aliyun_captcha_js.py``):data URL 优先、
+  http 原图取字节、URL 失败落 canvas、三级全失效才截图且标记来源;40 passed。
+
+## [0.14.4] - 2026-11-24
+
+修复 chat.z.ai 验证条「折叠态」导致滑块永远找不到的问题。
+
+### Fixed
+- **aliyun-captcha-js provider 支持折叠态展开**(``providers/aliyun_captcha_js.py``):
+  z.ai 的验证条初始为 `Click to start verification` 折叠态,
+  ``#aliyunCaptcha-sliding-slider`` 已在 DOM 但 ``visible=False``,
+  ``wait_in_targets`` 等「可见」必然超时 → 本地库报
+  ``slider_not_found``(24 次轮询全 hidden)、``slider_cdp`` 附着模式同样失败,
+  注册链整轮空转到 480s 超时。现:knob 等不到可见时先点开验证条
+  (``_expand_collapsed_bar`` / ``_EXPAND_JS``,只点自家 captcha 节点,
+  不改导航、不触表单),再等一次;仍不可见才抛错。附着(CDP)与自开页两条
+  路径共用此逻辑。
+
+### Changed
+- 版本 0.14.3 → 0.14.4。
+
 ## [0.14.3] - 2026-11-21
 
 z.ai 注册链路接自建打码站：新增 ``slider_cdp`` 类型（CDP 附着求解）。

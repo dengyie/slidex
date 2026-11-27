@@ -24,6 +24,13 @@ class SlidexConfig:
     trajectory_pool_recorded_only_mode: bool = False
     trajectory_pool_base_dir: Optional[str] = None
 
+    # ── image memory (0.15.0) ──
+    # 图像指纹记忆库：同图复用已验证缺口 + 成功手势（_image_memory.py）。
+    # hamming 是 piece_hash 模糊命中的汉明距离阈值（64bit dHash）。
+    image_memory_enabled: bool = True
+    image_memory_db: Optional[str] = None
+    image_memory_hamming: int = 6
+
     # ── remote captcha ──
     remote_captcha_enabled: bool = True
     remote_captcha_timeout: int = 180
@@ -128,6 +135,11 @@ class SlidexConfig:
             trajectory_pool_rotation_strategy=(os.environ.get("SLIDEX_TRAJ_POOL_STRATEGY") or "lru"),
             trajectory_pool_recorded_only_mode=env_bool("SLIDEX_TRAJ_POOL_RECORDED_ONLY", False),
             trajectory_pool_base_dir=os.environ.get("SLIDEX_TRAJ_POOL_DIR") or None,
+            image_memory_enabled=env_bool("SLIDEX_IMAGE_MEMORY_ENABLED", True),
+            image_memory_db=os.environ.get("SLIDEX_IMAGE_MEMORY_DB") or None,
+            image_memory_hamming=cls._safe_int(
+                os.environ.get("SLIDEX_IMAGE_MEMORY_HAMMING", ""), 6
+            ),
             remote_captcha_enabled=env_bool("SLIDEX_REMOTE_ENABLED", True),
             remote_captcha_timeout=cls._safe_int(os.environ.get("SLIDEX_REMOTE_TIMEOUT", "180"), 180),
             remote_captcha_poll_interval=cls._safe_int(os.environ.get("SLIDEX_REMOTE_POLL", "2"), 2),
