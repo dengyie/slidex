@@ -32,6 +32,10 @@ aigc「inpaint 抹除型」缺口检测——信号 4（inpaint 平滑度）+ �
 ### Verified
 - 三素材检测全中：212/92/129（修复前 212?/138/81）。
 - 全量回归 1394 passed + 20 skipped（基线 1392 + 新增 2）。
+- 实弹端到端成功（2026-11-29 04:10 station 0.16.5，z.ai 登录页）：
+  gap=167 arbitrated=smooth（三外观峰 3/147/252 全错，smooth_conf=12.72）
+  → drag 68 events → verify receipt VerifyCode=T001 → solve success
+  attempt=1。触发→成功 18s。
 
 ## [0.16.4] - 2026-11-28
 
