@@ -445,9 +445,11 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 except Exception:
                     return None
             meta[f"{key}_src"] = origin
-            logger.info("%s image source=%s bytes=%d", key, origin, len(data))
+            # loguru 用 {} 惰性格式化；曾写成 printf 风格 %s/%d 导致参数被整体
+            # 丢弃、线上看不到抽取通道与字节数（0.15.2 修复）。
+            logger.info("{} image source={} bytes={}", key, origin, len(data))
             if origin == "shot":
-                logger.warning("%s extract fell back to element screenshot "
+                logger.warning("{} extract fell back to element screenshot "
                                "(alpha lost / DSF-scaled) — gap detection may degrade", key)
             try:
                 box = await el.bounding_box()
