@@ -792,3 +792,47 @@ class TestVerifyUrlPattern:
     def test_unrelated_domain_not_matched(self):
         assert not self._match("https://g.clarity.ms/collect")
         assert not self._match("https://chat.z.ai/auth")
+
+
+class TestNestedEnvelope:
+    """0.15.5：z.ai 线上实证 Result 为嵌套 dict —— {Code:"Success",
+    Result:{VerifyCode:"F015", VerifyResult:false}}。顶层只有 API 受理
+    状态，行为判定在 Result 子对象。"""
+
+    def _validate(self, envelope: dict):
+        """走 validate_response 解析，返回 (verdict, upstream_code)。"""
+        import json as _json
+        import asyncio
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+        prov = AliyunCaptchaJsProvider.__new__(AliyunCaptchaJsProvider)
+        prov._last_upstream_code = None
+
+        class FakeResp:
+            url = "https://no8xfe-verify.captcha-open-southeast.aliyuncs.com/"
+
+            async def body(self):
+                return _json.dumps(envelope).encode()
+
+        verdict = asyncio.run(prov.validate_response(FakeResp()))
+        return verdict, prov._last_upstream_code
+
+    def test_nested_reject_carries_verify_code(self):
+        import asyncio
+        # F015 位置类拒绝：Result.VerifyCode 必须透传为 upstream_code
+        envelope = {"RequestId": "R", "Message": "success", "HttpStatusCode": 200,
+                    "Code": "Success", "Success": True,
+                    "Result": {"VerifyCode": "F015", "VerifyResult": False,
+                               "certifyId": "c1"}}
+        ret = self._validate(envelope)
+        assert ret == (False, "F015"), ret
+
+    def test_nested_success_passes(self):
+        envelope = {"Code": "Success", "Success": True,
+                    "Result": {"VerifyCode": "F000", "VerifyResult": True}}
+        ret = self._validate(envelope)
+        assert ret == (True, None), ret
+
+    def test_flat_envelope_unchanged(self):
+        envelope = {"success": True, "verifyResult": False, "verifyCode": "F001"}
+        ret = self._validate(envelope)
+        assert ret == (False, "F001"), ret

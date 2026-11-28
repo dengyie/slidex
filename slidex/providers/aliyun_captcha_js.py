@@ -1041,6 +1041,27 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 if data.get(key) is not None:
                     verify_code = str(data[key])
                     break
+            # 0.15.5：z.ai 线上实证（0.15.4 dump）真实信封是阿里云 API 双层结构
+            # `{Code:"Success", Success:true, Result:{VerifyCode:"F015",
+            # VerifyResult:false, certifyId:...}}`——行为判定在 Result 子对象里，
+            # 顶层只有 API 受理状态。旧解析只查顶层 → verifyCode 永远拿不到
+            # （upstream_code 归因盲区）。Result 为 dict 时下潜取嵌套字段。
+            if isinstance(data.get("Result"), dict):
+                nested = data["Result"]
+                if verify_result is None:
+                    nvr = nested.get("VerifyResult", nested.get("verifyResult"))
+                    if isinstance(nvr, bool):
+                        verify_result = nvr
+                    elif isinstance(nvr, str):
+                        text0 = nvr.strip().lower()
+                        if text0 in ("pass", "success", "true"):
+                            verify_result = True
+                        elif text0 in ("fail", "failed", "false"):
+                            verify_result = False
+                if verify_code is None:
+                    nc = nested.get("VerifyCode", nested.get("verifyCode"))
+                    if nc is not None:
+                        verify_code = str(nc)
             # 0.15.4 诊断：无论判成什么，先 dump 键名与短 body——线上曾因
             # 拒绝分支不打印信封导致 F 码归因盲区（验证失败无法区分
             # F001 风控 vs F015 位置错）。
@@ -1056,8 +1077,10 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                     f"code={verify_code} url={url[:120]}"
                 )
                 return False
+            # Result 为 dict（嵌套信封）时不是字符串判定值，跳过顶层 text 判定——
+            # 嵌套字段已在上面下潜提取。
             result = data.get("Result", data.get("VerifyResult"))
-            if result is not None:
+            if result is not None and not isinstance(result, dict):
                 text = str(result).strip().lower()
                 if text in ("pass", "success", "true"):
                     return True
