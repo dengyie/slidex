@@ -136,6 +136,7 @@ async ({ sceneId, mode, region, prefix }) => {
   document.body.appendChild(holder); document.body.appendChild(btn);
   window.__slidexCaptchaParam = null; window.__slidexCaptchaFail = null;
   window.__slidexCaptchaVerdict = null;
+  window.__slidexCaptchaVerdictBase = 0;
   window.initAliyunCaptcha({
     SceneId: sceneId, mode: mode, element: '#slidex-cap-holder', button: '#slidex-cap-btn',
     getInstance: i => { window.__slidexCaptchaInst = i; },
@@ -179,6 +180,10 @@ async ({ sceneId, mode, region, prefix }) => {
 # （verifyRefresh / _ARM_JS），粘性 installed 标志会让 observer 指向已脱离
 # 文档的旧节点——0.6.43 review 的 P2。这里以"正在观察的节点"为幂等键：
 # 节点没变直接返回，变了就断开旧的、重挂新的。
+# 0.16.3 baseline：verdict 是跨 attempt 持久变量，上一轮（或手动窗口）的
+# verdict=fail 会残留到本轮——z.ai 2026-11-28 实证：拖拽后 26ms 假败，实际
+# 挑战已被 SDK 升级为点选（无 verify POST）。拖拽前打 baseline 时间戳，
+# 判定只认 baseline 之后写入的 verdict。
 _OBSERVER_JS = """
 () => {
   const box = document.getElementById('aliyunCaptcha-sliding-text-box');
@@ -203,6 +208,17 @@ _OBSERVER_JS = """
   });
   obs.observe(box, { childList: true, characterData: true, subtree: true });
   window.__slidexCaptchaObsInst = obs;
+  return true;
+}
+"""
+
+# 每轮拖拽前重置判定基准（0.16.3）。必须独立于 _OBSERVER_JS——后者以
+# 被观察节点为幂等键，节点没变直接返回，无法承担"每轮重置"语义。
+# 清空 verdict 防残留；写 base 时间戳防"清空后旧节点 mutation 回灌"的竞态。
+_VERDICT_BASELINE_JS = """
+() => {
+  window.__slidexCaptchaVerdict = null;
+  window.__slidexCaptchaVerdictBase = Date.now();
   return true;
 }
 """
@@ -562,9 +578,14 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         SDK 每轮重试都会销毁重建弹窗 DOM（verifyRefresh / _ARM_JS），粘性
         installed 标志会让 observer 指向脱离文档的旧节点——0.6.43 review 的
         P2；_OBSERVER_JS 以节点身份为键自愈，因此每次拖拽前调用都是必要的。
+
+        0.16.3：同时重置 verdict baseline——跨 attempt/手动窗口残留的 verdict
+        会让 get_result 在拖后 26ms 假败（z.ai 2026-11-28 实证）。
         """
         try:
-            await self._targets(page)[0].evaluate(_OBSERVER_JS)
+            scope = self._targets(page)[0]
+            await scope.evaluate(_OBSERVER_JS)
+            await scope.evaluate(_VERDICT_BASELINE_JS)
         except Exception as e:
             logger.debug(f"aliyun-captcha-js observer install failed: {e}")
 
@@ -993,6 +1014,7 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                       p: window[{PARAM_VAR!r}] || null,
                       f: window[{FAIL_VAR!r}] || null,
                       v: window[{VERDICT_VAR!r}] || null,
+                      base: window.__slidexCaptchaVerdictBase || 0,
                     }})"""
                 )
             except Exception:
@@ -1003,6 +1025,9 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
             if fail:
                 return {"param": None, "verdict": "fail", "fail_code": fail.get("code")}
             v = st.get("v")
+            # baseline 过滤（0.16.3）：丢弃上一轮残留的旧 verdict
+            if v is not None and float(v.get("at") or 0) <= float(st.get("base") or 0):
+                v = None
             if v and v.get("verdict") == "success":
                 return {"param": None, "verdict": "success", "fail_code": None}
             if v and v.get("verdict") == "fail":
@@ -1129,18 +1154,30 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
             return None
 
     async def _dom_verdict(self, page: Page) -> Optional[bool]:
-        """observer 判定优先（瞬态文案），否则直读文案条。iframe 感知。"""
+        """observer 判定优先（瞬态文案），否则直读文案条。iframe 感知。
+
+        0.16.3：observer 的 verdict 只在 baseline 之后写入才算本轮结果——
+        跨 attempt / 手动窗口残留的旧 fail 会让本轮拖拽后 26ms 假败。
+        """
         scope = self._targets(page)[0]
         try:
             st = await scope.evaluate(
                 f"""() => ({{
                   v: window[{VERDICT_VAR!r}] || null,
+                  base: window.__slidexCaptchaVerdictBase || 0,
                   t: (document.getElementById('{_TEXT_BOX.lstrip('#')}') || {{}}).textContent || null,
                 }})"""
             )
         except Exception:
             st = {}
         v = (st or {}).get("v")
+        # 旧 verdict（baseline 之前写入）是上一轮的，必须丢弃。写 verdict 时
+        # 带 at 时间戳（_OBSERVER_JS），无 at 的视为不合规同样丢弃。
+        if v is not None:
+            v_at = float(v.get("at") or 0)
+            v_base = float((st or {}).get("base") or 0)
+            if v_at <= v_base:
+                v = None
         if v and v.get("verdict") == "success":
             return True
         if v and v.get("verdict") == "fail":
@@ -1207,6 +1244,7 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         return SolveResult(
             success=False,
             cookies=None,
+            error=f"{self.name}: rejected (upstream_code={upstream}, reason={reason})",
             code=self._result_code if self._result_code is not None else 1,
             verified=False,
             upstream_code=upstream,

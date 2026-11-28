@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.16.3] - 2026-11-28
+
+跨 attempt 残留 verdict 假败修复——baseline 时间戳过滤（z.ai 实弹实证）。
+
+### Fixed
+- **拖前 verdict baseline 重置 + 判定只认 baseline 后的 verdict**
+  （`slidex/providers/aliyun_captcha_js.py`）：`__slidexCaptchaVerdict` 是
+  跨 attempt 持久变量，observer 只写不清（success 才覆盖）。z.ai
+  2026-11-28 20:00 实弹实证：手动窗口拖拽失败 → observer 写入
+  verdict=fail → SDK 把挑战升级为 aigc 点选（截图：花瓶题）→ 新一轮
+  solve 拖完（46 事件 / 1604ms，无 verify POST——点选题不响应滑块
+  手势）→ `get_result` 首轮循环读到上一轮残留 fail → **26ms 假败**
+  （真实状态应是 no_receipt 等本轮回执）。修复三件套：
+  1. `_ARM_JS` 初始化 `__slidexCaptchaVerdictBase=0`；
+  2. 新增 `_VERDICT_BASELINE_JS`，`_ensure_observer` 每轮拖前清空
+     verdict 并写 `Date.now()` baseline（独立于 observer 的节点幂等
+     短路——幂等短路时也必须重置判定）；
+  3. `_dom_verdict` / `_wait_param_or_fail` 只认 `at > base` 的
+     verdict；无 `at` 的视为不合规丢弃（宁缺勿假）。
+- **reject 路径 error 归因**（同文件 `get_result`）：失败分支旧实现不
+  传 `error` → 日志打印 `provider solve failed (attempt=1): None`
+  无法区分拒绝/超时。现传 `rejected (upstream_code=…, reason=…)`。
+
+### Tests
+- 新增 `TestStaleVerdictBaseline`：残留 fail 丢弃 / 新鲜 fail、success
+  生效 / 无 at 丢弃 / baseline JS 语义与 `_ensure_observer` 调用链。
+- `TestGetResultFailureShape` 更新：reject 路径断言 error 归因非空。
+- 全量回归 1388 passed, 20 skipped。
+
 ## [0.16.2] - 2026-11-28
 
 物品型拼图检测器增强——三通道分歧仲裁（median-of-peaks）。

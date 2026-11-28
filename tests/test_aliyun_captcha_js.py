@@ -566,12 +566,107 @@ class TestGetResultFailureShape:
         assert res.success is False
         assert res.cookies is None
         assert res.code == 1  # 无数字码 → 按基类约定回退 1，让手势会话换族重采样
-        assert res.error is None
+        # 0.16.3：失败路径补 error 归因（旧实现 error=None，日志打印
+        # "failed (attempt=1): None" 无法区分拒绝/超时）
+        assert res.error and "rejected" in res.error
+        assert res.verified is False
+
 
     def test_success_verdict_still_returns_result(self):
         res = self._result_with_verdict(verdict=True)
         assert res.success is True
         assert res.code == 0
+
+
+class TestStaleVerdictBaseline:
+    """0.16.3：跨 attempt 残留的旧 verdict 必须被 baseline 过滤。
+
+    z.ai 2026-11-28 实测：手动窗口拖拽失败 → observer 写入 verdict=fail →
+    SDK 升级挑战为点选。新一轮 solve 拖完后 get_result 首轮循环就读到
+    上一轮残留的 fail → 26ms 假败（真实结果是 no_receipt，应等本轮回执）。
+    """
+
+    @staticmethod
+    def _provider_with_page(dom_state: dict):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+        provider = AliyunCaptchaJsProvider()
+        provider._result = None
+        page = MagicMock()
+        page.url = "https://chat.z.ai/auth"
+        page.context.cookies = AsyncMock(return_value=[])
+        page.evaluate = AsyncMock(return_value=dom_state)
+        # _targets(page)[0] 返回 page 自身即可（MagicMock evaluate 已 mock）
+        provider._targets = MagicMock(return_value=[page])
+        return provider, page
+
+    def _run_verdict(self, dom_state: dict):
+        import asyncio
+        provider, page = self._provider_with_page(dom_state)
+        return asyncio.run(provider._dom_verdict(page))
+
+    def test_stale_fail_verdict_ignored(self):
+        """verdict.at <= base → 上一轮残留，判定必须丢弃（返回 None 而非 False）。"""
+        verdict = self._run_verdict({
+            "v": {"verdict": "fail", "text": "验证失败", "at": 1000.0},
+            "base": 2000.0,  # baseline 在 verdict 之后（拖前重置过）
+            "t": None,
+        })
+        assert verdict is None
+
+    def test_fresh_fail_verdict_still_counts(self):
+        """verdict.at > base → 本轮新写入，fail 正常生效。"""
+        verdict = self._run_verdict({
+            "v": {"verdict": "fail", "text": "验证失败", "at": 3000.0},
+            "base": 2000.0,
+            "t": None,
+        })
+        assert verdict is False
+
+    def test_fresh_success_verdict_counts(self):
+        verdict = self._run_verdict({
+            "v": {"verdict": "success", "text": "验证通过", "at": 3000.0},
+            "base": 2000.0,
+            "t": None,
+        })
+        assert verdict is True
+
+    def test_missing_at_treated_as_stale(self):
+        """无时间戳的 verdict 视为不合规丢弃（宁缺勿假）。"""
+        verdict = self._run_verdict({
+            "v": {"verdict": "fail", "text": "验证失败"},
+            "base": 2000.0,
+            "t": None,
+        })
+        assert verdict is None
+
+    def test_baseline_js_resets_verdict_and_base(self):
+        """_VERDICT_BASELINE_JS 语义：清 verdict、写新 base。"""
+        import asyncio
+        from slidex.providers.aliyun_captcha_js import _VERDICT_BASELINE_JS
+
+        captured = {}
+
+        class FakeScope:
+            async def evaluate(self, js):
+                captured["js"] = js
+                return True
+
+        scope = FakeScope()
+        # 直接执行 JS 语义验证：JS 是 () => {...} 形式，手工模拟其副作用
+        state = {"verdict": {"verdict": "fail", "at": 1.0}, "base": 0}
+        # 提取函数体在 node 不可用时的轻量校验：确认关键赋值存在
+        assert "__slidexCaptchaVerdict = null" in _VERDICT_BASELINE_JS
+        assert "__slidexCaptchaVerdictBase = Date.now()" in _VERDICT_BASELINE_JS
+        # _ensure_observer 每轮都调用 baseline（不依赖 observer 幂等短路）
+        assert "_VERDICT_BASELINE_JS" in (
+            __import__("inspect").getsource(
+                __import__("slidex.providers.aliyun_captcha_js",
+                           fromlist=["AliyunCaptchaJsProvider"]).AliyunCaptchaJsProvider._ensure_observer
+            )
+        )
 
 
 # ── 折叠态（Click to start verification）────────────────────────────────────
