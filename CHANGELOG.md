@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.16.1] - 2026-11-28
+
+轨迹双重缩放修复——human 回放终点失真致 F015（0.16.0 线上实证）。
+
+### Fixed
+- **`GesturePlan.source_distance` + `_rescale_points` 用真实终点重标**
+  （`_gestures.py` / `providers/aliyun_captcha_js.py` / `_provider_mixin.py`）:
+  human 回放选轨按 travel 匹配（容差 10%），容差内**不缩放** → plan 点列
+  终点是录制距离，≠ travel。`perform_slide` 旧实现拿 gap_x（=travel）当
+  recorded_distance 强缩到 knob target → factor 双重偏差。线上实证链：
+  014（dist=136）× travel 128 选中 → target 179.4 → factor=179.4/128=1.4016
+  → 终点 136×1.4016=190.6 → piece left=A·k²+B·k=143.6，缺口 128 **偏 15.6px
+  （12%）→ F015**。现 plan 携带 `source_distance`（点列真实终点），
+  重标定按它算 factor：136×(179.4/136)=179.4 ✓。合成家族终点==生成距离，
+  `source_distance=None` 退回旧语义，行为不变。
+  - `perform_slide` 新增 `source_distance` 形参（mixin 按签名探测透传），
+    终点日志增加 `src=`/`终点=` 字段供线上核对。
+
+### Tests
+- 新增 `TestRescaleSourceDistance` 4 例：human 真实终点重标、合成 None 回退、
+  plan 字段携带、签名透传。52 provider tests passed。
+
 ## [0.16.0] - 2026-11-28
 
 兼容新版 aliyunCaptcha piece DOM：`<img id="aliyunCaptcha-puzzle">` 本体形态（旧 selector 永远落空）。

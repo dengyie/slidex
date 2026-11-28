@@ -285,6 +285,8 @@ class ProviderSolverMixin:
             kwargs["extra_overshoot"] = bool(plan.extra_overshoot)
         if "end_hold_scale" in params:
             kwargs["end_hold_scale"] = float(getattr(plan, "end_hold_scale", 1.0) or 1.0)
+        if "source_distance" in params:
+            kwargs["source_distance"] = getattr(plan, "source_distance", None)
         await self._provider.perform_slide(page, elements, travel, points, **kwargs)
 
     async def _settle_x5sec(self, page: Page, cookies: Optional[Dict]) -> Optional[Dict]:
@@ -487,6 +489,7 @@ class ProviderSolverMixin:
                 extra_overshoot=False,
                 end_hold_scale=1.0,
                 source_file=f"image_memory:{hit.hit_id}",
+                source_distance=float(scaled[-1][0]) if scaled else float(travel),
             )
             logger.info(
                 f"[{self.pure_user_id}] image memory gesture replay "

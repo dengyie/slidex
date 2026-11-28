@@ -76,6 +76,12 @@ class GesturePlan:
     extra_overshoot: bool
     end_hold_scale: float = 1.0
     source_file: Optional[str] = None
+    # 点列的真实终点位移（px）。合成家族 == 生成距离；human/image_memory 回放
+    # 是录制距离——容差内不缩放时 ≠ session.next 传入的 travel。provider 二次
+    # 反解重标定必须用它当 recorded_distance：拿 travel 顶替会把 factor 算错
+    # （0.16.1 线上实证：136 终点被按 128 缩 → ×1.4016 → piece 停在缺口右侧
+    # 15.6px → F015）。None = 退回旧语义（按调用方传入值缩放）。
+    source_distance: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.points = tuple(
@@ -419,6 +425,7 @@ class GestureSession:
         if template is not None:
             # code=-1 重放：个体化模板（已含时间缩放 + AR(1) 噪声）按新
             # 距离重标定，同录制同距离的重复重放逐点一致（重放契约）。
+            # 重标定后终点 == 本次 distance，直接如实记录。
             rescaled = scale_recorded_points(
                 template, self._replay_template_dist, distance, tolerance=0.10
             )
@@ -428,6 +435,7 @@ class GestureSession:
                 extra_overshoot=False,
                 end_hold_scale=1.0,
                 source_file=file,
+                source_distance=float(rescaled[-1][0]) if rescaled else distance,
             )
         raw = rec.get("points") or []
         rec_dist = float(rec.get("distance") or distance or 0.0)
@@ -459,6 +467,9 @@ class GestureSession:
             extra_overshoot=False,
             end_hold_scale=1.0,
             source_file=file,
+            # 个体化后点列的实际终点（可能 ≠ distance：录制距离在容差内
+            # 不缩放时保持原值）。provider 重标定按它算 factor。
+            source_distance=float(scaled[-1][0]) if scaled else distance,
         )
 
 

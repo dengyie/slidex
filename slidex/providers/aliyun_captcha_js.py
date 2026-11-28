@@ -534,15 +534,24 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
 
     @staticmethod
     def _rescale_points(
-        points: List[Tuple[int, int, int]], gap_x: float, target: float
+        points: List[Tuple[int, int, int]], gap_x: float, target: float,
+        source_distance: Optional[float] = None,
     ) -> List[Tuple[float, float, float]]:
         """把为 gap_x 生成的轨迹显式重定标到 target。
 
         必须 tolerance=0：缺口 bg px 与行程的相对差常在 10% 以内
         （z.ai 实测 213→235 = 9.4%），带死区的缩放器会静默跳过 →
         终点差 39px 必挂 F015（review 发现的致命坑）。
+
+        0.16.1：recorded_distance 优先用 ``source_distance``（plan 点列的
+        真实终点）。human 回放终点是录制距离（容差内不缩放 ≠ travel），
+        旧实现拿 travel 顶替 → factor = target/travel 但实际终点是录制
+        距离 → 双重偏差（0.16.0 线上实证：136 终点 ×(179.4/128)=190.6 →
+        piece 停在缺口右侧 15.6px → F015）。None（合成家族，终点==距离）
+        保持旧语义。
         """
-        scaled = scale_recorded_points(points, float(gap_x or 1.0), float(target), tolerance=0.0)
+        rec = float(source_distance) if source_distance else float(gap_x or 1.0)
+        scaled = scale_recorded_points(points, rec, float(target), tolerance=0.0)
         return [(x, y, delay) for (x, y, delay) in scaled]
 
     # ── 拖动 ───────────────────────────────────────────────────────────────
@@ -568,11 +577,14 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         cdp_session: Optional[Any] = None,
         extra_overshoot: bool = True,
         end_hold_scale: float = 1.0,
+        source_distance: Optional[float] = None,
     ) -> None:
         """拖滑块到二次反解出的行程（轨迹显式重定标 gap_x→T）。
 
         gap_x 语义来自 find_gap（背景图像素坐标）；trajectory 是为 gap_x
         生成的相对位移轨迹——形状（hold/抖动/收尾）保留，终点重定标到 T。
+        source_distance：轨迹的真实终点（human 回放 = 录制距离）；缺省按
+        gap_x（合成家族终点==生成距离，旧语义）。
         """
         self.bind_response_listener(page)
         await self._ensure_observer(page)
@@ -581,10 +593,11 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         if self._last_gap_x is not None and abs(self._last_gap_x - gap_used) <= 1.0:
             gap_used = self._last_gap_x  # mixin 截断前的 float 精度
         target = self._knob_target(gap_used, elements)
-        points = self._rescale_points(trajectory, gap_used, target)
+        points = self._rescale_points(trajectory, gap_used, target, source_distance)
         logger.info(
-            f"[aliyun-captcha-js] gap_x={gap_used:.1f}px → knob target={target:.1f}px "
-            f"(二次反解, points={len(points)})"
+            f"[aliyun-captcha-js] gap_x={gap_used:.1f}px (src={source_distance if source_distance else '—'}) "
+            f"→ knob target={target:.1f}px "
+            f"(二次反解, points={len(points)}, 终点={points[-1][0]:.1f})"
         )
 
         knob_box = await elements.slider_btn.bounding_box()

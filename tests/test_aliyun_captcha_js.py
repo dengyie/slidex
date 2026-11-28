@@ -855,3 +855,56 @@ class TestPieceSelector:
         """
         from slidex.providers.aliyun_captcha_js import _PIECE_IMG
         assert _PIECE_IMG.split(",")[0].strip() == "img#aliyunCaptcha-puzzle"
+
+
+class TestRescaleSourceDistance:
+    """0.16.1：_rescale_points 的 recorded_distance 必须用 plan 点列的真实终点。
+
+    线上实证（0.16.0，z.ai F015）：human 回放选 014（录制 dist=136），
+    session.next(travel=128) 容差内不缩放 → plan 终点仍 136；
+    perform_slide 旧实现拿 gap_x=128 当 recorded_distance →
+    factor=179.4/128=1.4016 → 终点 136×1.4016=190.6（超 11.2px）→
+    piece left=A·k²+B·k=143.6，缺口 128 偏 15.6px → F015。
+    修复：plan.source_distance 携带真实终点，重标定按它算 factor。
+    """
+
+    def test_human_plan_uses_source_distance_for_final_position(self):
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+        # 复刻 14:12 轮参数：终点 136 的轨迹，gap=128 → target=179.4
+        traj = [(0.0, 0.0, 40.0), (68.0, 0.0, 13.5), (136.0, 0.0, 40.0)]
+        # 旧语义（source_distance=None）：factor=179.4/128 → 终点 190.6（bug）
+        old = AliyunCaptchaJsProvider._rescale_points(traj, 128.0, 179.4, None)
+        assert abs(old[-1][0] - 190.6125) < 0.01  # 保留 bug 数值锚（136×179.4/128）
+        # 新语义：按真实终点 136 缩 → factor=179.4/136=1.3191 → 终点 179.4
+        new = AliyunCaptchaJsProvider._rescale_points(traj, 128.0, 179.4, 136.0)
+        assert abs(new[-1][0] - 179.4) < 0.05
+
+    def test_synthetic_plan_none_falls_back_to_gap(self):
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+        # 合成家族终点==生成距离：source_distance=None 退回旧语义（终点==gap 时正确）
+        traj = [(0.0, 0.0, 40.0), (64.0, 0.0, 13.5), (128.0, 0.0, 40.0)]
+        out = AliyunCaptchaJsProvider._rescale_points(traj, 128.0, 179.4, None)
+        assert abs(out[-1][0] - 179.4) < 0.05
+
+    def test_gesture_plan_carries_source_distance(self):
+        from slidex._gestures import GesturePlan
+        plan = GesturePlan(
+            archetype="human_replay",
+            points=[(0, 0, 40), (136, 0, 40)],
+            extra_overshoot=False,
+            source_distance=136.0,
+        )
+        assert plan.source_distance == 136.0
+        # 未传时为 None（合成家族）
+        plan2 = GesturePlan(
+            archetype="minimum_jerk",
+            points=[(0, 0, 40), (128, 0, 40)],
+            extra_overshoot=False,
+        )
+        assert plan2.source_distance is None
+
+    def test_perform_slide_signature_accepts_source_distance(self):
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+        import inspect
+        sig = inspect.signature(AliyunCaptchaJsProvider.perform_slide)
+        assert "source_distance" in sig.parameters
