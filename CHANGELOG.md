@@ -1,5 +1,76 @@
 # Changelog
 
+## [0.16.0] - 2026-11-28
+
+兼容新版 aliyunCaptcha piece DOM：`<img id="aliyunCaptcha-puzzle">` 本体形态（旧 selector 永远落空）。
+
+### Fixed
+- **piece selector 双形态兼容**（`providers/aliyun_captcha_js.py`）: 线上实证（z.ai）当前 SDK 的
+  piece 是 `<img id="aliyunCaptcha-puzzle">` **本体**（全高细条带 12~82×300），不再是容器内
+  子 `img`——旧 selector `#aliyunCaptcha-puzzle img` 匹配落空，`query_in_targets` 回退到页面级
+  搜索时可能抓到无信息元素。现 `_PIECE_IMG = "img#aliyunCaptcha-puzzle, #aliyunCaptcha-puzzle img"`
+  两种 DOM 形态都兼容，本体 img 优先。
+  注意：独立 masked-SQDIFF 复核表明细条 piece 本身信息量低、缺口检测内在不稳定
+  （同图双峰 x=177/x=148 得分接近），本修复是 DOM 兼容性修正，非 F015 的已证实解。
+
+### Tests
+- 新增 `TestPieceSelector` 2 例：selector 覆盖双形态、本体 img 优先。全量 1376 passed / 20 skipped。
+
+## [0.15.5] - 2026-11-28
+
+嵌套信封解析——`Result.VerifyCode` 透传，修复 F 码归因盲区。
+
+### Fixed
+- **阿里云 API 双层信封下潜**（`providers/aliyun_captcha_js.py`）: 0.15.4 线上 dump 实证真实
+  回执是 `{Code:"Success", Success:true, Result:{VerifyCode:"F015", VerifyResult:false, certifyId:...}}`
+  ——行为判定在 `Result` 子对象里，顶层只有 API 受理状态。旧解析只查顶层 → `verifyCode`
+  永远拿不到（`upstream_code` 归因盲区）。`Result` 为 dict 时下潜取嵌套 `VerifyResult`/
+  `VerifyCode`；dict 不再误入顶层字符串判定分支。
+
+### Tests
+- 新增 `TestNestedEnvelope` 3 例：嵌套拒绝（F015 透传）、嵌套成功、平铺旧格式兼容。
+  全量 1374 passed / 20 skipped。
+
+## [0.15.4] - 2026-11-28
+
+verify 回执 body dump——拒绝分支无日志致 F 码归因盲区。
+
+### Added
+- **回执诊断 dump**（`providers/aliyun_captcha_js.py`）: `validate_response` 无论判定结果，
+  先 INFO 输出回执键名与前 300 字节 body；`Result=fail` 字符串分支补 WARNING（result/code/url）。
+  线上曾因拒绝分支不打印信封，验证失败时无法区分 F001 风控 vs F015 位置错。
+  借此发现真实信封为嵌套结构（见 0.15.5）。诊断完成后可考虑降级/移除以控制日志量。
+
+## [0.15.3] - 2026-11-28
+
+verify 回执端点不匹配区域子域——33 连败真因。
+
+### Fixed
+- **`_VERIFY_URL_PAT` 扩展**（`providers/aliyun_captcha_js.py`）: z.ai 真实 verify 端点是
+  区域子域 `no8xfe-verify.captcha-open-southeast.aliyuncs.com`，旧 pattern 只认
+  `captcha-open.aliyuncs.com`/`VerifyIntelligentCaptcha` → verify 回执从不进入解析，
+  页面报「验证超时」且无任何上游码。加入 `captcha-open` 泛匹配后回执链路打通。
+
+### Tests
+- 新增 `TestVerifyUrlPattern`：区域子域/旧端点命中、无关域不误报。
+
+## [0.15.2] - 2026-11-28
+
+`_grab` 诊断日志 printf 风格被 loguru 丢弃——抽取通道/字节数线上不可见。
+
+### Fixed
+- **loguru 惰性格式**（`providers/aliyun_captcha_js.py`）: `logger.info("... %s %d", ...)`
+  printf 风格参数被 loguru 静默丢弃（其占位符是 `{}`），线上日志只剩静态文本，
+  抽取通道与字节数不可见。改为 `logger.info("{} image source={} bytes={}", ...)`。
+
+## [0.15.1] - 2026-11-28
+
+图像记忆库 review 硬化。
+
+### Fixed
+- **`slidex/_image_memory.py`**: 迁移保留旧数据 / 淘汰上限 / NaN·Inf 拒写 / provider 过滤 /
+  陈旧 hit 重置等 review 修正（详见 commit 48220ba）。
+
 ## [0.15.0] - 2026-11-28
 
 图像指纹记忆库：同一张挑战图再次出现时，直接复用已验证的缺口位置与成功手势，不再重新检测、重新生成。

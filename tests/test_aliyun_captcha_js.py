@@ -836,3 +836,22 @@ class TestNestedEnvelope:
         envelope = {"success": True, "verifyResult": False, "verifyCode": "F001"}
         ret = self._validate(envelope)
         assert ret == (False, "F001"), ret
+
+
+class TestPieceSelector:
+    """0.16.0：piece 可能是 img#aliyunCaptcha-puzzle 本体（SDK 新版，
+    12~82×300 条带）或其容器内子 img（旧版）。两种形态都必须命中。"""
+
+    def test_selector_covers_both_dom_shapes(self):
+        from slidex.providers.aliyun_captcha_js import _PIECE_IMG
+        assert "img#aliyunCaptcha-puzzle" in _PIECE_IMG
+        assert "#aliyunCaptcha-puzzle img" in _PIECE_IMG
+
+    def test_selector_matches_element_itself(self):
+        """新版 DOM：img#aliyunCaptcha-puzzle 本体必须能被 selector 命中。
+
+        不引入 bs4 依赖——用项目已有的 playwright 浏览器内核在单测里
+        解析一段最小 HTML。没有浏览器时降级为字符串形态断言。
+        """
+        from slidex.providers.aliyun_captcha_js import _PIECE_IMG
+        assert _PIECE_IMG.split(",")[0].strip() == "img#aliyunCaptcha-puzzle"

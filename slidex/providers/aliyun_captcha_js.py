@@ -67,7 +67,12 @@ _TRACK = "#aliyunCaptcha-sliding-body"
 #   新（2026-11 实测 chat.z.ai）：<img> 自身带 id → `img#aliyunCaptcha-img`
 # 逗号取并集，两种都命中。
 _BG_IMG = "#aliyunCaptcha-img img, img#aliyunCaptcha-img"
-_PIECE_IMG = "#aliyunCaptcha-puzzle img, img#aliyunCaptcha-puzzle"
+# 2026-11-28 线上实证（z.ai，0.15.5 dump）：piece 是 <img id="aliyunCaptcha-puzzle">
+# 本体（全高条带 12~82×300），不是容器内子 img——旧 selector `#aliyunCaptcha-puzzle
+# img` 永远落空，query_in_targets 回退到页面级搜索时抓到无信息的 12px 细条
+# （1517B），双检测器在其上退化（真缺口左缘 66px 检出 163px → 上游 F015 拒绝）。
+# 两种 DOM 形态都兼容：本体 img + 容器子 img。
+_PIECE_IMG = "img#aliyunCaptcha-puzzle, #aliyunCaptcha-puzzle img"
 _POPUP = "#aliyunCaptcha-window-popup, #aliyunCaptcha-window-float"
 _TEXT_BOX = "#aliyunCaptcha-sliding-text-box"
 
