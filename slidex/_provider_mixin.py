@@ -411,9 +411,12 @@ class ProviderSolverMixin:
 
         travel = int(clamp_travel(gap_x, elements.track_width_px))
         self._last_memory_gap_x = gap_x
+        # 0.16.2：仲裁状态随行日志（station 实弹归因依赖 peak_spread/arbitrated）
+        dbg = getattr(self._provider, "_last_gap_debug", None) or {}
         logger.info(
             f"[{self.pure_user_id}] gap detected at x={gap_x}px, "
-            f"travel={travel}px, confidence={confidence:.2f}"
+            f"travel={travel}px, confidence={confidence:.2f}, "
+            f"spread={dbg.get('peak_spread')}, arbitrated={dbg.get('arbitrated')}"
         )
         # 训练数据采集（0.14.3）：挑战图 + gap/confidence，轨迹在拖动后由
         # _record_training_trajectory 单独补记（fire-and-forget，不阻塞求解）
