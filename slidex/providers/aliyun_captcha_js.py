@@ -76,6 +76,27 @@ _PIECE_IMG = "img#aliyunCaptcha-puzzle, #aliyunCaptcha-puzzle img"
 _POPUP = "#aliyunCaptcha-window-popup, #aliyunCaptcha-window-float"
 _TEXT_BOX = "#aliyunCaptcha-sliding-text-box"
 
+# 0.16.4：拖拽前视口越界守卫。CDP Input.dispatchMouseEvent 的坐标是**视口坐标**，
+# z.ai 登录页窄视口实证（2026-11-28）：knob 中心 y=584.9 > innerHeight=513，
+# 鼠标事件落视口外 → SDK 收不到 pointerdown → piece 纹丝不动、无 verify POST、
+# get_result 干等 5s 超时（表现为"solve failed error=None"的假败）。
+# scrollIntoView 会连带滚动祖先滚动容器（z.ai 的 MAIN.overflow:auto），
+# 滚完回读 rect 作为派发坐标；evaluate 失败静默返回 None 沿用旧坐标。
+_ENSURE_KNOB_VISIBLE_JS = """() => {
+  const k = document.getElementById('aliyunCaptcha-sliding-slider');
+  if (!k) return null;
+  const rect = () => { const r = k.getBoundingClientRect();
+      return {x:r.x, y:r.y, width:r.width, height:r.height}; };
+  const before = rect();
+  const iw = window.innerWidth || 0, ih = window.innerHeight || 0;
+  const cx = before.x + before.width / 2, cy = before.y + before.height / 2;
+  const outside = !before.width || cx < 0 || cx > iw || cy < 0 || cy > ih;
+  if (outside) { try { k.scrollIntoView({block:'center', inline:'center'}); } catch (e) {} }
+  const after = rect();
+  return {x:after.x, y:after.y, width:after.width, height:after.height,
+          vw:window.innerWidth, vh:window.innerHeight, scrolled:outside};
+}"""
+
 _SUCCESS_PAT = ("验证通过", "验证成功", "verification success", "verified")
 _FAIL_PAT = ("验证失败", "失败", "verification failed", "failed", "timed out", "再试")
 
@@ -589,6 +610,31 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         except Exception as e:
             logger.debug(f"aliyun-captcha-js observer install failed: {e}")
 
+    async def _ensure_knob_visible(self, page: Page) -> Optional[Dict[str, float]]:
+        """0.16.4：拖拽前把 knob 滚进视口，回读最新视口坐标。
+
+        返回 dict{x,y,width,height,vw,vh,scrolled}；evaluate 失败或元素不存在
+        时返回 None（调用方沿用原坐标，静默降级）。在挑战 scope 上求值——
+        attach 模式下 scope 为真实 tab 的 Page/Frame，document 可访问。
+        """
+        try:
+            scope = self._targets(page)[0]
+            info = await scope.evaluate(_ENSURE_KNOB_VISIBLE_JS)
+        except Exception as e:
+            logger.debug(f"[aliyun-captcha-js] viewport guard skipped: {e}")
+            return None
+        if not isinstance(info, dict) or not info.get("width"):
+            return None
+        if info.get("scrolled"):
+            logger.info(
+                f"[aliyun-captcha-js] knob was outside viewport "
+                f"({info['vw']:.0f}x{info['vh']:.0f}) -> scrolled into view "
+                f"(new y={info['y']:.1f})"
+            )
+            # scrollIntoView 触发的祖先滚动是同步布局；留一帧给合成层与 SDK。
+            await asyncio.sleep(0.15)
+        return info
+
     async def perform_slide(
         self,
         page: Page,
@@ -624,6 +670,11 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         knob_box = await elements.slider_btn.bounding_box()
         if not knob_box:
             raise RuntimeError("Cannot get aliyunCaptcha knob bounding box")
+        # 0.16.4：视口越界守卫——knob 中心超出 innerWidth/innerHeight 时 CDP
+        # 鼠标事件落视口外（z.ai 窄视口实证 y=584.9 > 513），SDK 收不到按下。
+        guard = await self._ensure_knob_visible(page)
+        if guard is not None:
+            knob_box = guard  # 回读 rect 优先：scrollIntoView 后 handle 坐标可能过期
         start_x = knob_box["x"] + knob_box["width"] / 2
         start_y = knob_box["y"] + knob_box["height"] / 2
 
@@ -905,6 +956,10 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         元素被重建时会静默拖空，只有回读能发现。
         """
         kb = geo["knobBox"]
+        # 0.16.4：视口越界守卫（page.mouse 与 CDP dispatch 同源，坐标同为视口系）
+        guard = await self._ensure_knob_visible(page)
+        if guard is not None:
+            kb = (guard["x"], guard["y"], guard["width"], guard["height"])
         start_x = kb[0] + kb[2] / 2
         start_y = kb[1] + kb[3] / 2
         await page.mouse.move(start_x + random.uniform(-8, -3), start_y + random.uniform(2, 6))
@@ -985,6 +1040,12 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                     kb = (fresh["x"], fresh["y"], fresh["width"], fresh["height"])
         except Exception as e:
             raise DragDispatchError(f"knob re-box after warmup failed: {e}") from e
+        # 0.16.4：视口越界守卫在 warmup 之后执行——预热滚轮（±60px）本身会
+        # 改变滚动位置，守卫放前面会被自己的预热作废；放后面还能把 warmup
+        # 滚出视口的 knob 拉回来。
+        guard = await self._ensure_knob_visible(page)
+        if guard is not None:
+            kb = (guard["x"], guard["y"], guard["width"], guard["height"])
         sx = kb[0] + kb[2] / 2 + random.uniform(-2.5, 2.5)
         sy = kb[1] + kb[3] / 2 + random.uniform(-2.5, 2.5)
         pts_abs = [

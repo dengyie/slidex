@@ -7,6 +7,7 @@
 """
 
 import math
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -1051,3 +1052,98 @@ class TestRescaleSourceDistance:
         import inspect
         sig = inspect.signature(AliyunCaptchaJsProvider.perform_slide)
         assert "source_distance" in sig.parameters
+
+
+class TestViewportOverflowGuard:
+    """0.16.4：CDP 派发坐标是视口坐标；knob 在视口外时鼠标事件丢失。
+
+    z.ai 2026-11-28 线上实证：knob y=564.9 > innerHeight=513 → 拖动后
+    piece left 恒 0、无 verify POST、get_result 5s 超时。守卫必须先
+    scrollIntoView 再回读坐标。
+    """
+
+    def test_js_scrolls_when_center_outside_and_returns_fresh_rect(self):
+        from slidex.providers.aliyun_captcha_js import _ENSURE_KNOB_VISIBLE_JS
+        js = _ENSURE_KNOB_VISIBLE_JS
+        assert "scrollIntoView" in js
+        assert "getBoundingClientRect" in js
+        # 越界判据必须同时覆盖横纵两轴（不能只判 y）
+        assert "cx < 0 || cx > iw" in js
+        assert "cy < 0 || cy > ih" in js
+
+    @pytest.mark.asyncio
+    async def test_guard_overrides_stale_knob_box(self):
+        """越界回读坐标覆盖 handle 快照；派发的 mousedown 落在视口内。"""
+        from slidex.providers import ProviderElements
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+        provider = AliyunCaptchaJsProvider()
+        fresh = {"x": 250, "y": 389, "width": 40, "height": 40,
+                 "vw": 800, "vh": 513, "scrolled": True}
+        provider._ensure_knob_visible = mock.AsyncMock(return_value=fresh)
+        sent = []
+
+        class _Session:
+            async def send(self, method, params=None):
+                sent.append(dict(params))
+
+        class _Target:
+            async def evaluate(self, js):
+                return True
+
+        class _Page:
+            def __init__(self):
+                self._target = _Target()
+
+        provider._challenge_scope = _Target()  # _targets 命中它（无副作用）
+        provider.bind_response_listener = lambda page: None
+        elements = ProviderElements(
+            slider_btn=mock.AsyncMock(bounding_box=mock.AsyncMock(
+                return_value={"x": 250, "y": 565, "width": 40, "height": 40})),
+            slider_track=None, bg_img=None, piece_img=None,
+            track_width_px=260, metadata={},
+        )
+        traj = [(0, 0, 40), (10, 0, 20), (20, 0, 40)]
+        await provider.perform_slide(
+            _Page(), elements, 20, traj, cdp_session=_Session(),
+            extra_overshoot=False, end_hold_scale=1.0,
+        )
+        provider._ensure_knob_visible.assert_awaited_once()
+        # 事件起点必须用回读后的 y=389±20（+20 高度半），不是过期快照 565
+        press = [p for p in sent if p["type"] == "mousePressed"]
+        assert len(press) == 1
+        assert 395 <= press[0]["y"] <= 415, press[0]
+
+    @pytest.mark.asyncio
+    async def test_guard_silent_on_evaluate_failure(self):
+        """evaluate 抛错时守卫静默降级，不影响求解（与训练采集同纪律）。"""
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+        provider = AliyunCaptchaJsProvider()
+
+        class _Broken:
+            async def evaluate(self, js):
+                raise RuntimeError("frame detached")
+
+        class _Page:
+            pass
+
+        provider._challenge_scope = _Broken()
+        assert await provider._ensure_knob_visible(_Page()) is None
+
+    @pytest.mark.asyncio
+    async def test_guard_falls_back_when_no_knob(self):
+        """元素不存在（挑战刷新中）时不抛错、不滚动。"""
+        from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+        provider = AliyunCaptchaJsProvider()
+
+        class _NoKnob:
+            async def evaluate(self, js):
+                return None
+
+        class _Page:
+            pass
+
+        provider._challenge_scope = _NoKnob()
+        assert await provider._ensure_knob_visible(_Page()) is None

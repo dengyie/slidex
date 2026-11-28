@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.16.4] - 2026-11-28
+
+视口越界守卫——CDP 鼠标事件落视口外导致 SDK 收不到 pointerdown（z.ai 实弹实证）。
+
+### Fixed
+- **拖拽前把 knob 滚进视口并回读视口坐标**
+  （`slidex/providers/aliyun_captcha_js.py`）：CDP
+  `Input.dispatchMouseEvent`（以及 `page.mouse`）的坐标是**视口坐标**。
+  z.ai 2026-11-28 21:59 实证：knob y=584.9 > innerHeight=513（窄视口
+  登录页，MAIN 有 overflow:auto 但 scrollTop=0），6 步 +30px 仪器化拖拽
+  全过程的 knob/piece computed left 恒 0、无 verify POST、无 param——
+  SDK 根本没收到 pointerdown，0.16.3 的 baseline 修复生效后表现为
+  「拖完等满 5s 才报失败」而非 26ms 假败，但求解仍不可能成功。
+  新增 `_ENSURE_KNOB_VISIBLE_JS`：检测 knob 中心是否越出
+  innerWidth/innerHeight，越界则 `scrollIntoView({block:'center'})`
+  并回读 rect；`_ensure_knob_visible()` 在挑战 scope 上求值，evaluate
+  失败/元素不存在时静默降级（沿用旧坐标）。接入三条派发路径：
+  `perform_slide`（mixin CDP）、`_dispatch_plan_cdp`（armed 自武装，
+  放在 warmup 重取坐标之后以免被预热滚动作废）、`_drag_real`
+  （Playwright 鼠标同源视口系）。实测 scrollIntoView 后 MAIN.scrollTop
+  0→175、knob y=564.9→389.9，拖拽即时生效（piece left 按二次几何
+  0.47→5.5px 递增，verify POST 发出）。
+
+### Tests
+- 新增 `TestViewportOverflowGuard`：JS 越界判据覆盖横纵轴；回读坐标
+  覆盖过期 handle 快照（mousePressed y 落视口内）；evaluate 抛错/无
+  knob 静默降级。`tests/test_aliyun_captcha_js.py` 64 passed。
+
 ## [0.16.3] - 2026-11-28
 
 跨 attempt 残留 verdict 假败修复——baseline 时间戳过滤（z.ai 实弹实证）。
