@@ -7,6 +7,7 @@
 """
 
 import math
+import os
 from unittest import mock
 
 import cv2
@@ -20,6 +21,9 @@ from slidex._slide_geometry import (
     aliyun_jigsaw_knob_for_piece,
     aliyun_jigsaw_piece_left,
 )
+
+# 线上截获的 aigc inpaint 素材（0.16.5 回归，真值见 test_inpaint_smooth_arbitration）
+FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "inpaint")
 
 
 # ── 几何定律 ────────────────────────────────────────────────────────────────
@@ -191,6 +195,35 @@ class TestAliyunJigsawMatcher:
         _, _, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
         assert "peak_spread" in debug and "arbitrated" in debug
         assert isinstance(debug["peak_spread"], int)
+
+    def test_inpaint_smooth_arbitration(self):
+        """0.16.5：aigc「独立物品 inpaint」缺口——平滑峰仲裁胜出（真实素材回归）。
+
+        实弹实证（z.ai 2026-11-28，F015）：inpaint 型素材的缺口是
+        「把物品从背景抹除」，三外观信号全部被外观相似区骗走——clock
+        三峰 72/174/75 真值 212、necklace 166/125/138 真值 92——中位数
+        仲裁救不回。唯一指向真值的是信号 4（inpaint 处局部高频塌陷）。
+        fixtures/inpaint/ 下三组 bg/piece 均为线上截获素材，真值经
+        像素叠加目验校准：clock=212、necklace=92、pantry=129。
+        """
+        truth = {"clock": 212, "necklace": 92, "pantry": 129}
+        for name, expected in truth.items():
+            bg = cv2.imread(f"{FIXTURE_DIR}/{name}_bg.png")
+            piece = cv2.imread(f"{FIXTURE_DIR}/{name}_piece.png", cv2.IMREAD_UNCHANGED)
+            gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+            assert gap == expected, (
+                f"{name}: gap={gap} != {expected} (arb={debug['arbitrated']}, "
+                f"smooth_conf={debug.get('smooth_conf')})"
+            )
+
+    def test_smooth_conf_always_in_debug(self):
+        """0.16.5：smooth_conf 恒在 debug（共识路径也曾引用未定义变量 →
+        find_gap 整体 NameError 返回 None，0.16.5 开发期实证）。"""
+        piece = _piece_rgba()
+        bg = _bg_with_imprint(imprint_x=150, piece=piece)
+        gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert gap is not None  # 共识路径不得因 debug 字典异常失败
+        assert "smooth_conf" in debug and "smooth_top5" in debug
 
 
 # ── Provider 契约 ───────────────────────────────────────────────────────────

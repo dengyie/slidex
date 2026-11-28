@@ -217,6 +217,7 @@ class AliyunJigsawMatcher:
             cy, cx = np.nonzero(contour)
             fy, fx = np.nonzero(eroded)
             ry, rx = np.nonzero(ring)
+            gy, gx = np.nonzero(mask)  # 全形状点集（信号 4 用）
             if len(cx) < 20:
                 return None, 0.0, debug
 
@@ -247,6 +248,16 @@ class AliyunJigsawMatcher:
             contrast = np.where(
                 (fill_counts > 0) & (ring_counts > 0), fill_mean - ring_mean, 0.0
             ).astype(np.float32)
+
+            # 信号 4（0.16.5）：inpaint 平滑度。新一代 aigc 缺口生成是
+            # 「把物品从背景抹除」（inpaint），缺口处局部高频显著低于四周
+            # （clock 实证 hf(212)=1.54 vs hf(75)=14.10；necklace hf(92)=2.64
+            # 全场最低）。alpha 形状沿 x 平移对高频能量积分，**极小值**才是
+            # 真缺口——与前三个"峰=max"信号方向相反，注意 _norm_smooth 取逆。
+            blur = cv2.GaussianBlur(bg_gray, (0, 0), 2.0)
+            hf = np.abs(bg_gray - blur)
+            smoothness_raw, _ = _shifted_mean(gy, gx, hf)
+            smoothness = -smoothness_raw  # 越平滑值越大（峰=max 语义对齐）
 
             # 信号 3：内容一致（掩码 SQDIFF，取逆 → 相似度）。保持全分辨率：
             # 实测半分辨率（INTER_AREA）会混合形状边界，模板与压痕失配，
@@ -281,19 +292,44 @@ class AliyunJigsawMatcher:
             med = float(np.median(combined))
             confidence = (hi - med) / (hi + 1e-6)
 
-            # 0.16.2 三峰仲裁：三通道峰位严重分歧 = 至少一侧被照片纹理污染
-            # （物品型拼图实证：edge 68 / contrast 27 / content 56，求和融合
-            # 被 edge+contrast 拖到 26，F015）。中位数弃两端取中间派——
-            # 0161 三峰中位恰为真值 56；0160（270/239/129）中位 239 也成立。
+            # 0.16.2 三峰仲裁 / 0.16.5 四峰 + inpaint 平滑仲裁：通道峰位严重
+            # 分歧 = 至少一侧被照片纹理污染。0.16.2 用三峰中位数（对经典
+            # "压痕叠白"缺口成立：单侧噪声出局）。0.16.5 aigc「独立物品」
+            # 素材实证：三信号**全部**被外观相似区骗走（clock 三峰 174/182/75
+            # 真值 212；necklace 166/125/138 真值 92）——外观相似性通道对
+            # inpaint 缺口系统性失灵，唯一指向真值的是信号 4（inpaint 处
+            # 局部高频塌陷，非外观匹配、不会被物品纹理骗）。仲裁升级：
+            # 平滑峰与其它三峰都不相邻（> tol）→ 平滑峰胜（aigc 缺口）；
+            # 否则维持三峰中位数（经典缺口，平滑信号在纹理图上不可靠）。
             edge_peak = int(edge.argmax())
             contrast_peak = int(np.clip(contrast, 0, None).argmax())
             content_peak = int(content.argmax())
+            smooth_peak = int(smoothness.argmax())
+            # 平滑信号置信度量：真 inpaint 缺口的 hf 是全场显著低点（中位/最低
+            # 比值大），平纹理上随机低点则 min≈median（比值≈1）。无条件计算——
+            # debug 字典恒引用，仲裁分支与诊断都需要它。
+            sm_min = float(smoothness_raw.min())
+            sm_med = float(np.median(smoothness_raw))
+            smooth_conf = sm_med / sm_min if sm_min > 1e-6 else 1.0
             peaks = [edge_peak, contrast_peak, content_peak]
             spread = max(peaks) - min(peaks)
             arbitrated = False
             if spread > AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL:
-                best = int(np.median(peaks))
                 arbitrated = True
+                near_smooth = any(
+                    abs(p - smooth_peak) <= AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL
+                    for p in peaks
+                )
+                # 平滑信号置信门：真 inpaint 缺口是局部高频塌陷——中位/最低
+                # 比值 clock 7.7 / pantry 4.3 / necklace 1.75；合成平纹理图
+                # （经典压痕夹具）无任何 inpaint，比值恒 1.03（噪声波动）。
+                # 阈值 1.3 留出 1.03→1.75 的分离带，压住合成随机低点。
+                if not near_smooth and smooth_conf >= 1.3:
+                    best = smooth_peak
+                    arbitrated = "smooth"
+                else:
+                    best = int(np.median(peaks))
+                    arbitrated = True
 
             debug = {
                 "bx0": bx0,
@@ -301,6 +337,8 @@ class AliyunJigsawMatcher:
                 "edge_top5": [(int(i), round(float(edge[i]), 1)) for i in np.argsort(edge)[::-1][:5]],
                 "contrast_top5": [(int(i), round(float(contrast[i]), 1)) for i in np.argsort(contrast)[::-1][:5]],
                 "content_top5": [(int(i), round(float(content[i]), 3)) for i in np.argsort(content)[::-1][:5]],
+                "smooth_top5": [(int(i), round(float(smoothness_raw[i]), 1)) for i in np.argsort(smoothness_raw)[:5]],
+                "smooth_conf": round(smooth_conf, 2),
                 "combined_best": round(hi, 3),
                 "peak_spread": spread,
                 "arbitrated": arbitrated,

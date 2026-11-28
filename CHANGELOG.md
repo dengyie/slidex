@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.16.5] - 2026-11-29
+
+aigc「inpaint 抹除型」缺口检测——信号 4（inpaint 平滑度）+ 四峰仲裁（z.ai 实弹 F015 根治）。
+
+### Fixed
+- **F015 位置错误根因：外观相似性信号对 inpaint 缺口系统性失灵**
+  （`slidex/_image_match.py`）：新一代 aigc 素材生成方式是「把独立物品
+  从背景抹除」（inpaint），缺口无压痕硬边、无叠白——edge/contrast/content
+  三信号**全部**被「外观相似区」骗走（线上截获素材实证：clock 三峰
+  72/174/75 真值 212，necklace 166/125/138 真值 92，pantry 250/81/81
+  真值 129）。0.16.2 三峰中位数仲裁在「三峰全错」时无解——F015。
+- **信号 4（inpaint 平滑度）**：缺口处局部高频能量显著塌陷（inpaint
+  从周围插值，非纹理拷贝）——GaussianBlur(σ=2) 高频残差按 alpha 形状
+  平移积分，**极小值**即真缺口（clock hf(212)=1.54 vs 三峰处 7~14；
+  necklace hf(92) 全场最低）。该信号非外观匹配、不会被物品纹理骗。
+- **四峰仲裁**：三峰分歧 > tol 时，若平滑峰与三峰均不相邻且平滑置信度
+  `smooth_conf`（中位/最低比值）≥ 1.3 → 平滑峰胜（arb="smooth"）；
+  否则维持三峰中位数。实测三素材 smooth_conf = 7.7/1.75/4.3，合成经典
+  压痕夹具恒 1.03（无 inpaint 区，平滑峰是随机低点）——1.3 分离带
+  两端留白。共识路径（spread ≤ tol）不仲裁，行为与 0.16.2 一致。
+- **共识路径 NameError**：debug 字典无条件引用 `smooth_conf` 但变量
+  仅在分歧分支内定义——spread ≤ tol 时 find_gap 整体抛 NameError 被
+  顶层 except 吞掉返回 None。0.16.5 开发期实证（共识夹具 gap=None），
+  平滑置信度上提为无条件计算。
+- debug 新增 `smooth_top5` / `smooth_conf`（station 实弹归因字段）。
+- 新增真实素材回归：`tests/fixtures/inpaint/`（线上截获三组 bg/piece，
+  真值像素叠加校准 clock=212/necklace=92/pantry=129）， +
+  `test_smooth_conf_always_in_debug` 锁 NameError 回归。
+
+### Verified
+- 三素材检测全中：212/92/129（修复前 212?/138/81）。
+- 全量回归 1394 passed + 20 skipped（基线 1392 + 新增 2）。
+
+## [0.16.4] - 2026-11-28
+
 ## [0.16.4] - 2026-11-28
 
 视口越界守卫——CDP 鼠标事件落视口外导致 SDK 收不到 pointerdown（z.ai 实弹实证）。
