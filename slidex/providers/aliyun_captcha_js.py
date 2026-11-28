@@ -1041,6 +1041,13 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 if data.get(key) is not None:
                     verify_code = str(data[key])
                     break
+            # 0.15.4 诊断：无论判成什么，先 dump 键名与短 body——线上曾因
+            # 拒绝分支不打印信封导致 F 码归因盲区（验证失败无法区分
+            # F001 风控 vs F015 位置错）。
+            logger.info(
+                "[aliyun-captcha-js] verify receipt keys={} body={}",
+                sorted(data.keys()), body.decode("utf-8", errors="ignore")[:300],
+            )
             if verify_result is False:
                 if verify_code:
                     self._last_upstream_code = verify_code
@@ -1057,6 +1064,10 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 if text in ("fail", "failed", "false"):
                     if verify_code:
                         self._last_upstream_code = verify_code
+                    logger.warning(
+                        "[aliyun-captcha-js] verify receipt REJECTED: result={} "
+                        "code={} url={}", result, verify_code, url[:120],
+                    )
                     return False
             code = data.get("Code", data.get("code"))
             # 信封 style：Code="Success" 只说明 API 调用受理，**不是**验证放行；
