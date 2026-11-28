@@ -106,7 +106,11 @@ _CANVAS_PNG_JS = """el => {
 
 # 滑块判定的 aliyuncs 端点（VerifyIntelligentCaptcha）。字段名随版本漂移，
 # 多字段尽力判定；无法解析时返回 None，不阻塞 DOM/observer 兜底。
-_VERIFY_URL_PAT = ("VerifyIntelligentCaptcha", "captcha-open.aliyuncs.com", "captcha.aliyuncs.com")
+# 0.15.3：z.ai 实证 verify 走区域子域 `captcha-open-southeast.aliyuncs.com`
+# （`-verify` 分流子域），旧 pat `captcha-open.aliyuncs.com` 不匹配 → verify
+# 回执从未解析，几何全对也拿不到 verdict，页面最终报「验证超时」。放宽为
+# `captcha-open` 前缀通配（覆盖 open/-southeast/-verify 全部变体）。
+_VERIFY_URL_PAT = ("VerifyIntelligentCaptcha", "captcha-open", "captcha.aliyuncs.com")
 
 # 成功/失败判定注入点：宿主把 success 回调参数挂到这个 window 变量
 PARAM_VAR = "__slidexCaptchaParam"

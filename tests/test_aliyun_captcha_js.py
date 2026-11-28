@@ -767,3 +767,28 @@ async def test_extract_screenshot_is_last_resort():
     assert "screenshot" in bg.calls and "screenshot" in piece.calls
     assert elements.metadata["bg_src"] == "shot"
     assert elements.metadata["piece_src"] == "shot"
+
+
+# ── verify 回执端点匹配（0.15.3 区域子域）────────────────────────────────────
+
+class TestVerifyUrlPattern:
+    """z.ai 实证（2026-11-28）：verify 走 `no8xfe-verify.captcha-open-southeast.aliyuncs.com`，
+    旧 pat `captcha-open.aliyuncs.com` 不匹配 → 回执解析从未触发，几何全对也拿不到
+    verdict，页面最终「验证超时」。pat 放宽为 `captcha-open` 前缀后这些 URL 全命中。"""
+
+    def _match(self, url: str) -> bool:
+        from slidex.providers.aliyun_captcha_js import _VERIFY_URL_PAT
+        return any(pat in url for pat in _VERIFY_URL_PAT)
+
+    def test_regional_subdomain_matches(self):
+        assert self._match("https://no8xfe-verify.captcha-open-southeast.aliyuncs.com/")
+        assert self._match("https://no8xfe.captcha-open-southeast.aliyuncs.com/")
+
+    def test_legacy_endpoints_still_match(self):
+        assert self._match("https://captcha-open.aliyuncs.com/VerifyIntelligentCaptcha")
+        assert self._match("https://captcha.aliyuncs.com/VerifyIntelligentCaptcha")
+        assert self._match("https://x.aliyuncs.com/VerifyIntelligentCaptcha")
+
+    def test_unrelated_domain_not_matched(self):
+        assert not self._match("https://g.clarity.ms/collect")
+        assert not self._match("https://chat.z.ai/auth")
