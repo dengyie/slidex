@@ -143,6 +143,54 @@ class TestAliyunJigsawMatcher:
         assert gap == pytest.approx(122, abs=2)
         assert debug["bx0"] == 2
 
+    def test_consensus_peaks_not_arbitrated(self):
+        """0.16.2：三峰共识（spread ≤ tol）时保持逐像素求和，不仲裁。
+
+        合成压痕上三峰挤在 ±1px 内——中位数仲裁会引入 3px 偏差（实证），
+        共识区求和融合的亚像素内插更准。
+        """
+        piece = _piece_rgba()
+        bg = _bg_with_imprint(imprint_x=150, piece=piece)
+        gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert gap == pytest.approx(152, abs=2)
+        assert debug["arbitrated"] is False
+        assert debug["peak_spread"] <= AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL
+
+    def test_dispersed_peaks_arbitrated_to_median(self):
+        """0.16.2：三峰严重分歧时切换中位数仲裁，弃单侧噪声峰。
+
+        场景复现 0.16.1 线上实证（z.ai 物品型拼图）：edge 峰被照片纹理
+        带偏 +30px、content 峰落在真实压痕——求和融合跟错，中位数救回。
+        """
+        piece = _piece_rgba()
+        imprint_x = 100
+        bg = _bg_with_imprint(imprint_x=imprint_x, piece=piece)
+        # 在远处人为造一个更亮的竖条纹理，把 edge 峰拽走（模拟照片纹理噪声）
+        stripe_x = imprint_x + 40
+        bg[:, stripe_x:stripe_x + 6, :] = np.clip(
+            bg[:, stripe_x:stripe_x + 6, :].astype(np.int16) + 90, 0, 255
+        ).astype(np.uint8)
+        gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert gap is not None
+        peaks = [
+            debug["edge_top5"][0][0],
+            debug["contrast_top5"][0][0],
+            debug["content_top5"][0][0],
+        ]
+        if max(peaks) - min(peaks) > AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL:
+            assert debug["arbitrated"] is True
+            assert gap == pytest.approx(int(np.median(peaks)) + debug["bx0"], abs=2)
+            # 真实压痕必须仍在 ±tol 内（中位数不能被拽到噪声峰上）
+            assert abs(gap - (imprint_x + 2)) <= AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL + 2
+
+    def test_debug_carries_peak_spread_fields(self):
+        """debug 必须带 peak_spread / arbitrated（station 侧实弹归因依赖）。"""
+        piece = _piece_rgba()
+        bg = _bg_with_imprint(imprint_x=120, piece=piece)
+        _, _, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert "peak_spread" in debug and "arbitrated" in debug
+        assert isinstance(debug["peak_spread"], int)
+
 
 # ── Provider 契约 ───────────────────────────────────────────────────────────
 

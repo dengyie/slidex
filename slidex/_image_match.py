@@ -149,9 +149,20 @@ class AliyunJigsawMatcher:
 
     三信号各自 min-max 归一后等权相加；置信度取峰-中位差。返回的 gap_x 是
     压痕左缘在背景图像素坐标（含 bx0 修正），由 provider 再换算 CSS 与行程。
+
+    0.16.2 仲裁层（z.ai 2026-11-28 实证）：新一代出现"独立物品贴图"拼图
+    （56×300 灯泡+手，非背景纹理拷贝）——edge/contrast 两个通道同时被照片
+    纹理带偏（峰 68/27，真值 56），逐像素求和融合跟着错到 26 → F015。
+    三通道峰位分歧 > AGREEMENT_TOL 时说明至少一侧被污染，逐像素求和会把
+    噪声峰也加进来；此时改用三峰中位数仲裁（单侧噪声自动出局）。共识时
+    （峰互相靠近）保留逐像素求和——合成夹具实证共识区中位数会偏 3px，
+    求和融合的亚像素内插更准。两锚定样本 + 三合成夹具全验证。
     """
 
     ALPHA_THRESHOLD = 200
+    # 三峰分歧阈值（bg px）：低于此值视为共识，走逐像素求和；高于则仲裁。
+    # 线上锚定样本分歧 41/141px，合成共识 0~1px，取 12 居中。
+    PEAK_DISAGREEMENT_TOL = 12
 
     @staticmethod
     def find_gap_contour_contrast(
@@ -269,6 +280,21 @@ class AliyunJigsawMatcher:
             hi = float(combined.max())
             med = float(np.median(combined))
             confidence = (hi - med) / (hi + 1e-6)
+
+            # 0.16.2 三峰仲裁：三通道峰位严重分歧 = 至少一侧被照片纹理污染
+            # （物品型拼图实证：edge 68 / contrast 27 / content 56，求和融合
+            # 被 edge+contrast 拖到 26，F015）。中位数弃两端取中间派——
+            # 0161 三峰中位恰为真值 56；0160（270/239/129）中位 239 也成立。
+            edge_peak = int(edge.argmax())
+            contrast_peak = int(np.clip(contrast, 0, None).argmax())
+            content_peak = int(content.argmax())
+            peaks = [edge_peak, contrast_peak, content_peak]
+            spread = max(peaks) - min(peaks)
+            arbitrated = False
+            if spread > AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL:
+                best = int(np.median(peaks))
+                arbitrated = True
+
             debug = {
                 "bx0": bx0,
                 "best_dx": best,
@@ -276,6 +302,8 @@ class AliyunJigsawMatcher:
                 "contrast_top5": [(int(i), round(float(contrast[i]), 1)) for i in np.argsort(contrast)[::-1][:5]],
                 "content_top5": [(int(i), round(float(content[i]), 3)) for i in np.argsort(content)[::-1][:5]],
                 "combined_best": round(hi, 3),
+                "peak_spread": spread,
+                "arbitrated": arbitrated,
             }
             if confidence < 0.2:
                 logger.warning(f"AliyunJigsawMatcher 置信度过低: {confidence:.2f}（峰不够孤立）")

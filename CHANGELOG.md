@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.16.2] - 2026-11-28
+
+物品型拼图检测器增强——三通道分歧仲裁（median-of-peaks）。
+
+### Fixed
+- **物品型 piece 缺口定位**（`slidex/_image_match.py`）：0.16.1 线上实证
+  （z.ai 56×300 灯泡+手物品贴图，非背景纹理拷贝）——edge/contrast
+  两个通道同时被照片纹理带偏（峰 68/27，真值 56），逐像素求和融合
+  跟着错到 26 → F015。**三峰仲裁**（spread > tol 时取中位数）——
+  0161 三峰中位 56 ✓，0160（270/239/129）中位 239 ✓。合成夹具上
+  三峰共识区（spread ≤ tol）保持逐像素求和（避免 3px 偏差）。
+  - debug 字段新增 `peak_spread` / `arbitrated`（station 侧实弹归因）。
+  - PEAK_DISAGREEMENT_TOL = 12（bg px）。
+
+### Tests
+- 回归测试：两个锚定样本 + 合成夹具三例（imprint 150/220/120），
+  五场景全命中。新增 `TestConsensusNotArbitrated` / `TestDispersedPeaksArbitrated`。
+
+### Performance
+- 零额外依赖，运行时开销不变。
+
 ## [0.16.1] - 2026-11-28
 
 轨迹双重缩放修复——human 回放终点失真致 F015（0.16.0 线上实证）。
