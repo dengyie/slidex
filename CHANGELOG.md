@@ -31,6 +31,15 @@ F015 后重武装全新挑战（attach 模式红线落地）——终结「失�
 - `TestRearmAfterF015`（3 例）：F015 触发 rearm + 重试链路走通（attempt
   2/3 各一次）；F001 不触发；rearm 失败即停不空转。
 
+### Fixed（实弹接线轮补丁）
+- **rearm 后等素材 src 换新**：knob 可见 ≠ 素材就位——SDK 先建弹窗骨架
+  后异步填图，rearm 后 1s grab 到旧图（实弹：attempt 2 与 attempt 1 检测
+  值逐字段相同 x=7px/smooth_conf=118.97 → 拖完无回执 timeout）。现轮询
+  bg img src 变化（≤8s），未确认时退化 settle 2s。
+- **F015 路径不再走 legacy `_wait_slider`**：其选择器（#nc_1_n1z/.btn_slide）
+  永远匹配不到 aliyun knob，rearm ok 后被它判 False 误停（实弹 21:19
+  取证）。rearm 内部已等 knob，直接 continue。
+
 ### Verified
 - 全量回归 1399 passed + 20 skipped（0.16.6 基线 1396 + 新增 3）。
 - 实弹（0.16.6 部署轮）：round 1 T001 success attempt=1，归因行已带

@@ -457,10 +457,13 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         两次实证）。本方法是模块 docstring 红线「失败（F015）换 cert 并重置/
         关闭弹窗——重试前必须重新武装」在 attach 模式的落地：真实鼠标事件再点
         「点击开始验证」（SDK 不响应 JS click，0.16.4 实弹实证），必要时先
-        scrollIntoView（视口守卫同语义），等新挑战 knob 可见。
+        scrollIntoView（视口守卫同语义），等新挑战 knob 可见**且素材 src
+        换新**（knob 可见 ≠ 素材就位——SDK 先建骨架后异步填图，拖旧图
+        实弹实证必 timeout）。
 
         Returns:
-            True = 新挑战就绪（knob 可见，可进下一轮 attempt）；
+            True = 新挑战就绪（素材已换新，或轮询未确认时退化 settle 后，
+            可进下一轮 attempt）；
             False = 无法重武装（调用方按不可重试处理，走原停止路径）。
         """
         try:
@@ -481,6 +484,17 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
             if not box or box["width"] <= 0 or box["height"] <= 0:
                 logger.warning("[aliyun-captcha-js] rearm: captcha-text not visible")
                 return False
+            # 记录旧素材 src：SDK 复用 bg/piece img 节点，src 未换时 grab 到
+            # 旧图 → attempt 2 拖旧位置（0.16.7 实弹实证：rearm 后 1s grab，
+            # 两次检测值逐字段相同 x=7px/smooth_conf=118.97 → 拖完无回执
+            # timeout）。
+            old_src = None
+            old_el, _ = await query_in_targets(targets, _BG_IMG)
+            if old_el is not None:
+                try:
+                    old_src = await old_el.get_attribute("src")
+                except Exception:
+                    old_src = None
             await page.mouse.click(
                 box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
             )
@@ -488,7 +502,27 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
             if not knob:
                 logger.warning("[aliyun-captcha-js] rearm: knob not visible after re-trigger")
                 return False
-            logger.info("[aliyun-captcha-js] rearm ok: fresh challenge armed for retry")
+            # 等素材真正换新（新挑战 = 新 dataurl/URL），最多 8s。knob 可见 ≠
+            # 素材就位——SDK 先建弹窗骨架后异步填图。
+            fresh = False
+            for _ in range(16):
+                el, _ = await query_in_targets(self._targets(page), _BG_IMG)
+                if el is not None:
+                    try:
+                        src = await el.get_attribute("src")
+                        if src and src != old_src:
+                            fresh = True
+                            break
+                    except Exception:
+                        pass  # 节点瞬时 detach，下一轮再取
+                await asyncio.sleep(0.5)
+            if fresh:
+                logger.info("[aliyun-captcha-js] rearm ok: fresh challenge armed for retry")
+                return True
+            # src 轮询未确认（DOM 形态差异 / 素材恰好复用同图）——退化固定
+            # settle。宁可慢一拍，不可拖旧图。
+            await asyncio.sleep(2.0)
+            logger.info("[aliyun-captcha-js] rearm ok (material refresh unconfirmed, settle 2s)")
             return True
         except Exception as e:
             logger.warning(f"[aliyun-captcha-js] rearm failed: {e}")
