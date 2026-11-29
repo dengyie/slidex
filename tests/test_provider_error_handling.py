@@ -20,6 +20,7 @@ def cleanup_test_providers():
         "slide-failure-cleanup",
         "dispatch-fail",
         "f015-retry",
+        "travel0-retry",
     ]
     for name in test_providers:
         if name in ProviderRegistry._providers:
@@ -421,3 +422,62 @@ class TestRearmAfterF015:
         assert success is False
         assert provider.rearm.await_count == 1
         assert provider.get_result_calls == 1  # 重武装失败即停，不进 attempt 2
+
+
+class Travel0RetryProvider(CaptchaProvider):
+    """首次 find_gap 返回 gap=0（travel=0 检测失败），其后正常（0.16.7）"""
+
+    name = "travel0-retry"
+
+    def __init__(self):
+        super().__init__()
+        self.refresh_challenge = AsyncMock(return_value=True)
+        self.rearm = AsyncMock(return_value=True)
+        self.find_gap_calls = 0
+
+    async def detect(self, page):
+        return True
+
+    async def locate_elements(self, page):
+        return ProviderElements(
+            slider_btn=AsyncMock(),
+            slider_track=AsyncMock(),
+            bg_img=AsyncMock(),
+            piece_img=AsyncMock(),
+            track_width_px=260,
+            metadata={"slider_type": "jigsaw-captcha-js"},
+        )
+
+    async def extract_images(self, page, elements):
+        return b"fake_bg", b"fake_piece"
+
+    async def find_gap(self, bg_bytes, piece_bytes):
+        self.find_gap_calls += 1
+        if self.find_gap_calls == 1:
+            return 0, 0.94  # gap=0 → travel=0
+        return 150, 0.8
+
+    async def perform_slide(self, page, elements, gap_x, trajectory, cdp_session=None):
+        self._result = True  # base get_result 轮询该标记
+
+    def validate_response(self, response):
+        return True
+
+
+@pytest.mark.asyncio
+async def test_travel0_refreshes_and_retries():
+    """travel=0 检测失败 → 弹窗内刷新重掷素材 → attempt 2 成功（0.16.7）。
+
+    旧路径 travel=0 直接 return 落 legacy 烧预算（实弹 21:46 取证）。
+    """
+    SliderSolver.register_provider("travel0-retry", Travel0RetryProvider, detection_priority=1)
+    solver = SliderSolver(provider="travel0-retry")
+    page = AsyncMock()
+    page.context.cookies = AsyncMock(return_value=[])
+    await solver._detect_and_init_provider(page)
+    provider = solver._provider
+    success, cookies = await solver._solve_with_provider(page)
+    assert success is True
+    provider.refresh_challenge.assert_awaited_once()
+    provider.rearm.assert_not_awaited()  # 检测类失败走刷新，不走重武装
+    assert provider.find_gap_calls == 2

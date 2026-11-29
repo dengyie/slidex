@@ -112,6 +112,18 @@ _ENSURE_TEXT_VISIBLE_JS = """() => {
   return {scrolled: true};
 }"""
 
+# 0.16.7 检测类失败重试：弹窗内 SDK 刷新按钮（重掷素材，弹窗保持）。
+# 只认 refresh 命名节点，不盲点其它 button（避免误关弹窗）。
+_REFRESH_JS = """() => {
+  const cands = [...document.querySelectorAll('[id*="refresh" i], [class*="refresh" i]')]
+    .filter(e => { const r = e.getBoundingClientRect();
+                   return r.width > 3 && r.height > 3; });
+  const b = cands[0];
+  if (!b) return null;
+  b.click();
+  return b.id || (b.className || '').toString().slice(0, 40);
+}"""
+
 _SUCCESS_PAT = ("验证通过", "验证成功", "verification success", "verified")
 _FAIL_PAT = ("验证失败", "失败", "verification failed", "failed", "timed out", "再试")
 
@@ -527,6 +539,53 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         except Exception as e:
             logger.warning(f"[aliyun-captcha-js] rearm failed: {e}")
             return False
+
+    async def refresh_challenge(self, page: Page) -> bool:
+        """弹窗内点 SDK 刷新按钮重掷素材（检测类失败重试用，0.16.7）。
+
+        检测拿不到可用行程（gap=0 → travel=0 等）时弹窗仍开着——同一素材
+        重检测只会复刻同一结果。点 SDK 刷新按钮（真实按钮节点，JS click
+        对 refresh 生效——0.14.4 实测先例）换新素材，比关弹窗+重武装快。
+        Returns True = 素材已换新（bg img src 变化确认）。
+        """
+        try:
+            targets = self._targets(page)
+            old_el, _ = await query_in_targets(targets, _BG_IMG)
+            old_src = None
+            if old_el is not None:
+                try:
+                    old_src = await old_el.get_attribute("src")
+                except Exception:
+                    old_src = None
+            if not await self._click_refresh(targets):
+                logger.warning("[aliyun-captcha-js] refresh: refresh button not found")
+                return False
+            for _ in range(12):  # ≤6s 等素材换新
+                el, _ = await query_in_targets(targets, _BG_IMG)
+                if el is not None:
+                    try:
+                        src = await el.get_attribute("src")
+                        if src and src != old_src:
+                            logger.info("[aliyun-captcha-js] refresh ok: new material rolled")
+                            return True
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.5)
+            logger.warning("[aliyun-captcha-js] refresh: material src unchanged after click")
+            return False
+        except Exception as e:
+            logger.warning(f"[aliyun-captcha-js] refresh_challenge failed: {e}")
+            return False
+
+    async def _click_refresh(self, targets) -> bool:
+        for target in targets:
+            try:
+                hit = await target.evaluate(_REFRESH_JS)
+            except Exception:  # noqa: BLE001 - 目标可能已 detach
+                continue
+            if hit:
+                return True
+        return False
 
     async def extract_images(
         self, page: Page, elements: ProviderElements

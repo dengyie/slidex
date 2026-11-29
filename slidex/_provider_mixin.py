@@ -169,7 +169,22 @@ class ProviderSolverMixin:
                     travel, points = await self._jigsaw_travel_and_points(page, elements)
 
                 if travel is None or travel <= 0:
-                    logger.warning(f"[{self.pure_user_id}] cannot determine travel (travel={travel})")
+                    # 0.16.7：检测类失败（gap=0 等）≠ 风控拒绝——弹窗还开着，
+                    # 同素材重检测只会复刻同一结果。点 SDK 刷新按钮重掷素材
+                    # （弹窗内，比关弹窗重武装快）；此前直接 return 落 legacy
+                    # 烧预算（实弹 21:46 取证）。
+                    logger.warning(
+                        f"[{self.pure_user_id}] cannot determine travel "
+                        f"(travel={travel}) -> refreshing challenge"
+                    )
+                    if attempt < self.PROVIDER_SLIDE_RETRIES and hasattr(
+                        self._provider, "refresh_challenge"
+                    ):
+                        try:
+                            if await self._provider.refresh_challenge(page):
+                                continue  # 新素材就位，进下一轮 attempt
+                        except Exception as e:
+                            logger.debug(f"[{self.pure_user_id}] refresh_challenge error: {e}")
                     return False, None
 
                 plan = self._memory_gesture_plan(session, float(travel), last_code)
