@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.16.6] - 2026-11-29
+
+0.16.5 production-code-quality-review 全面修复——confidence 语义切换 + 可观测性补全。
+
+### Fixed
+- **smooth 仲裁胜出时 confidence 改用 hf 谷深度**（review P2-1/P2-3，
+  `slidex/_image_match.py`）：旧值刻画三外观融合曲线的峰-中位差，在
+  inpaint 素材上天然扁平（clock 实弹 0.39）——既可能被 `<0.2` 低置信门
+  **否决 smooth 的决定性答案**（有解报无解），又误导运维「低 conf=匹配
+  歧义」判读。新语义 `(med-min)/med`：clock 0.39→0.87 / pantry 0.52→0.77
+  / necklace 0.43；门下界 smooth_conf≥1.3 ⇒ conf≥0.23，恒过 0.2 门，
+  两道门语义自洽。
+- **归因行日志补 smooth_conf**（review P2-2，`slidex/_provider_mixin.py`）：
+  1.3 门仅 5 样本标定（最近真样本 necklace 1.75），此前 station 日志
+  无法区分「阈值边界案」vs「素材无 inpaint」。
+- **`_last_gap_debug` 按 attempt 重置**（review P3-7）：provider 实例
+  长驻，素材抓取等早退路径不经过 find_gap 时，残留 debug 会把上一轮
+  挑战的 arbitrated/smooth_conf 张冠李戴到本轮归因日志。
+- **`SMOOTH_CONF_MIN = 1.3` 提为类常量**（review P3-5，原内联魔数）。
+- **幽灵引用与陈旧文档**（review P3-4）：`_norm_smooth`（不存在的函数）
+  注释改为 argmin 语义；类/方法 docstring 三信号→四信号，补 0.16.5
+  仲裁史与方法论链接。
+- 平滑峰直接 `smoothness_raw.argmin()`（去掉仅服务 argmax 的取负中间量）。
+
+### Tests
+- `test_smooth_win_reports_hf_valley_confidence`：clock fixture 锁新
+  confidence 语义（≥门下界 0.23 且 >旧值 0.39）。
+- `test_near_smooth_guard_keeps_median`：锁定 near_smooth 守卫——hf 谷
+  显著（conf≥1.3）且三峰分歧时，平滑峰与外观峰相邻 ⇒ 必须中位路径
+  （防 smooth 峰在经典压痕上劫持仲裁）。
+- 真实素材回归补 fixture 缺失 fail-fast（原 cvtColor 密码化报错）。
+
+### Verified
+- 全量回归 1396 passed + 20 skipped（0.16.5 基线 1394 + 新增 2）。
+- 三素材 smooth 轮 conf = 0.87/0.43/0.77，检测位置不变（212/92/129）。
+
 ## [0.16.5] - 2026-11-29
 
 aigc「inpaint 抹除型」缺口检测——信号 4（inpaint 平滑度）+ 四峰仲裁（z.ai 实弹 F015 根治）。

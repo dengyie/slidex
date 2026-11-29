@@ -129,7 +129,7 @@ find_gap_with_confidence = SliderImageMatcher.find_gap_with_confidence
 
 
 class AliyunJigsawMatcher:
-    """AliyunCaptcha.js 2.0 拼图缺口定位 — 边缘 × 对比度 × 内容 三信号共识检测器。
+    """AliyunCaptcha.js 2.0 拼图缺口定位 — 边缘 × 对比度 × 内容 × inpaint 平滑度 四信号仲裁检测器。
 
     与经典 nc 拼图不同，AliyunCaptcha.js 2.0 的拼图块是带 alpha 通道的整条
     PNG（52×200，形状只占其中一小段），背景 296×200 被拉伸到 300 宽渲染。
@@ -146,9 +146,15 @@ class AliyunJigsawMatcher:
     3. **内容一致**：拼图块像素本就是从缺口处抽取的素材，带 alpha 掩码的
        SQDIFF 应在真实缺口处出现强极小值（z.ai 实测 2026-11-02 复盘：亮色
        照片上"边缘+对比度"双信号仍可能选错峰——F015，第三信号提供共识）。
+    4. **inpaint 平滑度（0.16.5）**：aigc「独立物品」素材的缺口是"把物品
+       从背景抹除"——无压痕硬边无叠白，前三信号**全部**被外观相似区骗走
+       （实证 clock 三峰 72/174/75 真值 212）。缺口处 inpaint 插值使局部
+       高频塌陷，alpha 形状平移对 hf 积分的极小值即真缺口；三峰分歧且
+       平滑峰独立（smooth_conf ≥ SMOOTH_CONF_MIN）时仲裁胜出。
 
-    三信号各自 min-max 归一后等权相加；置信度取峰-中位差。返回的 gap_x 是
-    压痕左缘在背景图像素坐标（含 bx0 修正），由 provider 再换算 CSS 与行程。
+    前三信号 min-max 归一后等权相加；置信度取峰-中位差（smooth 仲裁胜出
+    时改用 hf 谷深度，见仲裁分支注释）。返回的 gap_x 是压痕左缘在背景图
+    像素坐标（含 bx0 修正），由 provider 再换算 CSS 与行程。
 
     0.16.2 仲裁层（z.ai 2026-11-28 实证）：新一代出现"独立物品贴图"拼图
     （56×300 灯泡+手，非背景纹理拷贝）——edge/contrast 两个通道同时被照片
@@ -157,12 +163,22 @@ class AliyunJigsawMatcher:
     噪声峰也加进来；此时改用三峰中位数仲裁（单侧噪声自动出局）。共识时
     （峰互相靠近）保留逐像素求和——合成夹具实证共识区中位数会偏 3px，
     求和融合的亚像素内插更准。两锚定样本 + 三合成夹具全验证。
+
+    0.16.5 仲裁升级：0.16.2 中位数在「三峰全错」时无解（inpaint 型素材
+    三外观峰全被相似区骗走），信号 4 的平滑峰此时独立胜出（arbitrated=
+    "smooth"）；经典缺口维持三峰中位数。方法论详见
+    [[滑块验证码 inpaint 缺口检测最佳实践]]（vault Note/AI/经验/）。
     """
 
     ALPHA_THRESHOLD = 200
     # 三峰分歧阈值（bg px）：低于此值视为共识，走逐像素求和；高于则仲裁。
     # 线上锚定样本分歧 41/141px，合成共识 0~1px，取 12 居中。
     PEAK_DISAGREEMENT_TOL = 12
+    # 平滑仲裁置信门（hf 积分中位/最低比值，0.16.5 引入 0.16.6 提为常量）：
+    # 真 inpaint 缺口 clock 7.7 / pantry 4.3 / 烛台 3.3 / necklace 1.75；
+    # 合成经典压痕夹具（无 inpaint 区）恒 1.03。1.3 = 分离带（1.03→1.75）
+    # 中点偏下，两端留白。
+    SMOOTH_CONF_MIN = 1.3
 
     @staticmethod
     def find_gap_contour_contrast(
@@ -173,7 +189,9 @@ class AliyunJigsawMatcher:
 
         Returns:
             (gap_x, confidence, debug) — gap_x 为压痕左缘在背景图上的像素 x；
-            confidence ∈ [0,1]；debug 含 bx0 / 三信号 top5。
+            confidence ∈ [0,1]（三峰融合峰-中位差；arbitrated="smooth" 时为
+            hf 谷深度 (med-min)/med）；debug 含 bx0 / 四信号 top5 /
+            smooth_conf / peak_spread / arbitrated。
             失败返回 (None, confidence, debug)。
         """
         debug: Dict = {}
@@ -253,11 +271,10 @@ class AliyunJigsawMatcher:
             # 「把物品从背景抹除」（inpaint），缺口处局部高频显著低于四周
             # （clock 实证 hf(212)=1.54 vs hf(75)=14.10；necklace hf(92)=2.64
             # 全场最低）。alpha 形状沿 x 平移对高频能量积分，**极小值**才是
-            # 真缺口——与前三个"峰=max"信号方向相反，注意 _norm_smooth 取逆。
+            # 真缺口——方向与前三信号（峰=max）相反，直接取 raw 曲线 argmin。
             blur = cv2.GaussianBlur(bg_gray, (0, 0), 2.0)
             hf = np.abs(bg_gray - blur)
             smoothness_raw, _ = _shifted_mean(gy, gx, hf)
-            smoothness = -smoothness_raw  # 越平滑值越大（峰=max 语义对齐）
 
             # 信号 3：内容一致（掩码 SQDIFF，取逆 → 相似度）。保持全分辨率：
             # 实测半分辨率（INTER_AREA）会混合形状边界，模板与压痕失配，
@@ -304,7 +321,7 @@ class AliyunJigsawMatcher:
             edge_peak = int(edge.argmax())
             contrast_peak = int(np.clip(contrast, 0, None).argmax())
             content_peak = int(content.argmax())
-            smooth_peak = int(smoothness.argmax())
+            smooth_peak = int(smoothness_raw.argmin())
             # 平滑信号置信度量：真 inpaint 缺口的 hf 是全场显著低点（中位/最低
             # 比值大），平纹理上随机低点则 min≈median（比值≈1）。无条件计算——
             # debug 字典恒引用，仲裁分支与诊断都需要它。
@@ -323,10 +340,18 @@ class AliyunJigsawMatcher:
                 # 平滑信号置信门：真 inpaint 缺口是局部高频塌陷——中位/最低
                 # 比值 clock 7.7 / pantry 4.3 / necklace 1.75；合成平纹理图
                 # （经典压痕夹具）无任何 inpaint，比值恒 1.03（噪声波动）。
-                # 阈值 1.3 留出 1.03→1.75 的分离带，压住合成随机低点。
-                if not near_smooth and smooth_conf >= 1.3:
+                if not near_smooth and smooth_conf >= AliyunJigsawMatcher.SMOOTH_CONF_MIN:
                     best = smooth_peak
                     arbitrated = "smooth"
+                    # confidence 语义随仲裁切换（0.16.6 review P2-1/P2-3）：
+                    # 三外观融合曲线在 inpaint 素材上本就扁平（clock 实弹旧
+                    # conf 仅 0.39），旧值既误导「低 conf=匹配歧义」判读，
+                    # 又可能被 <0.2 门否决 smooth 的决定性答案（有解报无解）。
+                    # 改用 hf 谷深度 (med-min)/med：clock≈0.87 / necklace≈0.43
+                    # / 合成平纹理≈0；门阈值 ≥SMOOTH_CONF_MIN ⇒ conf≥0.23，
+                    # 恒过下方 0.2 门，两道门语义自洽。
+                    if sm_med > 1e-6:
+                        confidence = min(1.0, (sm_med - sm_min) / sm_med)
                 else:
                     best = int(np.median(peaks))
                     arbitrated = True

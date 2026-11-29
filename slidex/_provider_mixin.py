@@ -139,6 +139,12 @@ class ProviderSolverMixin:
                 self._image_memory_hit = None
                 self._last_memory_gap_x = None
                 self._last_challenge_images = (None, None)
+                # gap 归因 debug 按 attempt 重置（0.16.6 review P3-7）：provider
+                # 实例长驻（station 服务进程），素材抓取等早退路径不经过 find_gap
+                # 时，残留的上一轮 debug 会把旧挑战的 arbitrated/smooth_conf
+                # 张冠李戴到本轮归因日志上。
+                if hasattr(self._provider, "_last_gap_debug"):
+                    self._provider._last_gap_debug = {}
                 if slider_type == "scale":
                     btn_box = await elements.slider_btn.bounding_box()
                     track_box = await elements.slider_track.bounding_box()
@@ -412,11 +418,14 @@ class ProviderSolverMixin:
         travel = int(clamp_travel(gap_x, elements.track_width_px))
         self._last_memory_gap_x = gap_x
         # 0.16.2：仲裁状态随行日志（station 实弹归因依赖 peak_spread/arbitrated）
+        # 0.16.6 review P2-2：补 smooth_conf——1.3 门仅 5 样本标定（最近真样本
+        # necklace 1.75），无此字段则阈值边界案与「素材无 inpaint」无法区分。
         dbg = getattr(self._provider, "_last_gap_debug", None) or {}
         logger.info(
             f"[{self.pure_user_id}] gap detected at x={gap_x}px, "
             f"travel={travel}px, confidence={confidence:.2f}, "
-            f"spread={dbg.get('peak_spread')}, arbitrated={dbg.get('arbitrated')}"
+            f"spread={dbg.get('peak_spread')}, arbitrated={dbg.get('arbitrated')}, "
+            f"smooth_conf={dbg.get('smooth_conf')}"
         )
         # 训练数据采集（0.14.3）：挑战图 + gap/confidence，轨迹在拖动后由
         # _record_training_trajectory 单独补记（fire-and-forget，不阻塞求解）

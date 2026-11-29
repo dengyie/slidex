@@ -210,6 +210,10 @@ class TestAliyunJigsawMatcher:
         for name, expected in truth.items():
             bg = cv2.imread(f"{FIXTURE_DIR}/{name}_bg.png")
             piece = cv2.imread(f"{FIXTURE_DIR}/{name}_piece.png", cv2.IMREAD_UNCHANGED)
+            assert bg is not None and piece is not None, (
+                f"fixture missing/corrupt: {FIXTURE_DIR}/{name}_*.png "
+                "(真实素材回归不可跳过——检测行为锁)"
+            )
             gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
             assert gap == expected, (
                 f"{name}: gap={gap} != {expected} (arb={debug['arbitrated']}, "
@@ -224,6 +228,62 @@ class TestAliyunJigsawMatcher:
         gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
         assert gap is not None  # 共识路径不得因 debug 字典异常失败
         assert "smooth_conf" in debug and "smooth_top5" in debug
+
+    def test_smooth_win_reports_hf_valley_confidence(self):
+        """0.16.6 review P2-1/P2-3：smooth 仲裁胜出时 confidence 必须换用
+        hf 谷深度，而非三外观融合曲线的峰-中位差。
+
+        旧语义下 clock 真素材 smooth 挑中真值却返回 conf 0.39——既可能被
+        <0.2 门整体否决（有解报无解），又误导下游「低 conf=匹配歧义」判读。
+        新语义：(med-min)/med，clock fixture 必须显著高于旧值且恒过 0.2 门。
+        """
+        bg = cv2.imread(f"{FIXTURE_DIR}/clock_bg.png")
+        piece = cv2.imread(f"{FIXTURE_DIR}/clock_piece.png", cv2.IMREAD_UNCHANGED)
+        gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert gap == 212 and debug["arbitrated"] == "smooth"
+        # hf 谷深度 ≥ (SMOOTH_CONF_MIN-1)/SMOOTH_CONF_MIN ≈ 0.23（门下界），
+        # 且必须明显高于旧三峰融合语义给出的 0.39 才算修复生效
+        assert conf >= 1.0 - 1.0 / AliyunJigsawMatcher.SMOOTH_CONF_MIN
+        assert conf > 0.39
+
+    def test_near_smooth_guard_keeps_median(self):
+        """0.16.6 review P3-6：平滑谷与三峰相邻时必须留在中位路径。
+
+        near_smooth 守卫防止 smooth 峰在经典压痕上劫持仲裁：即使 hf 谷
+        显著（smooth_conf ≥ SMOOTH_CONF_MIN），只要平滑峰与任一外观峰
+        相邻（≤ tol），就维持三峰中位数。夹具：压痕矩形整体强模糊（制造
+        真平滑谷落在缺口处）+ 远处亮条拽散 edge 峰（制造分歧触发仲裁）。
+        """
+        piece = _piece_rgba()
+        imprint_x = 120
+        bg = _bg_with_imprint(imprint_x=imprint_x, piece=piece)
+        mask = (piece[:, :, 3] > 200).astype(np.uint8)
+        ph, pw = mask.shape
+        # 压痕矩形强模糊 → hf 谷正落在缺口（inpaint 特征，smooth_conf 高）
+        region = bg[0:ph, imprint_x:imprint_x + pw]
+        bg[0:ph, imprint_x:imprint_x + pw] = cv2.GaussianBlur(region, (0, 0), 9.0)
+        # 远处亮竖条拽走 edge 峰 → 三峰分歧进入仲裁
+        stripe_x = imprint_x + 90
+        bg[:, stripe_x:stripe_x + 6, :] = np.clip(
+            bg[:, stripe_x:stripe_x + 6, :].astype(np.int16) + 90, 0, 255
+        ).astype(np.uint8)
+        gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert gap is not None
+        # 前置条件：谷必须显著（证明拒绝 smooth 的是 near_smooth 守卫而非
+        # 置信门），且分歧确实触发了仲裁
+        assert debug["smooth_conf"] >= AliyunJigsawMatcher.SMOOTH_CONF_MIN, (
+            f"fixture must produce decisive valley, got smooth_conf={debug['smooth_conf']}"
+        )
+        peaks = [
+            debug["edge_top5"][0][0],
+            debug["contrast_top5"][0][0],
+            debug["content_top5"][0][0],
+        ]
+        assert max(peaks) - min(peaks) > AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL, (
+            f"fixture must disperse peaks for arbitration, got spread={debug['peak_spread']}"
+        )
+        assert debug["arbitrated"] is True  # 不得是 "smooth"
+        assert abs(gap - (imprint_x + 2)) <= AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL + 2
 
 
 # ── Provider 契约 ───────────────────────────────────────────────────────────
