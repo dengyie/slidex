@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.16.7] - 2026-11-29
+
+F015 后重武装全新挑战（attach 模式红线落地）——终结「失败烧满预算」。
+
+### Fixed
+- **`AliyunCaptchaJsProvider.rearm()`**（`slidex/providers/aliyun_captcha_js.py`）：
+  SDK 在 mouseup 判负（F015）后立即关闭弹窗，旧流程 attempt 2 定位不到
+  slider 直接放弃 → legacy 兜底 → **300s manual wait 烧满预算 → 1002**
+  （2026-11-29 实弹两次实证）。模块 docstring 红线「失败（F015）换 cert
+  并重置/关闭弹窗——重试前必须重新武装」此前只在 acquire 路径实现，
+  本方法补齐 attach 模式：真实鼠标事件再点「点击开始验证」（SDK 不响应
+  JS click，0.16.4 实弹实证），越视口先 scrollIntoView（视口守卫同语义），
+  等新挑战 knob 可见；重武装前重置 `_challenge_scope`（旧弹窗已 detach）。
+- **mixin 重试接线**（`slidex/_provider_mixin.py`）：`_wait_slider` 落空且
+  `result.upstream_code == "F015"` 时调用 `rearm`，成功则 `continue` 进
+  下一轮 attempt；F001 风控类**不**重武装（重拖只会追加风控样本），
+  rearm 失败按原路径停止。
+
+### Context（新失败模式取证）
+- 实弹捕获 `inpaint-over-texture` 素材（垂坠耳环叠在头发上，UUID 见
+  station 日志 2026-11-29 21:01）：inpaint 在头发上**重建头发纹理**，真缺口
+  （x≈95，耳垂下紫色残痕 + overlay 目验 + edge/content 双峰独立指向
+  89/97）处 hf=11.5 **无塌陷**——信号 4 的核心假设失效，smooth 峰
+  漂到真天空区（244，hf=1.4），smooth_conf=6.71 高置信仍错 → F015。
+  检测侧暂无可靠判别式（clock 反例：edge/content 同样成对一致但指向
+  错误区），重试新挑战是当前最优缓解——新挑战随机重掷素材类型。
+
+### Tests
+- `TestRearmAfterF015`（3 例）：F015 触发 rearm + 重试链路走通（attempt
+  2/3 各一次）；F001 不触发；rearm 失败即停不空转。
+
+### Verified
+- 全量回归 1399 passed + 20 skipped（0.16.6 基线 1396 + 新增 3）。
+- 实弹（0.16.6 部署轮）：round 1 T001 success attempt=1，归因行已带
+  `smooth_conf=3.45`、confidence=0.71（hf 谷深度语义生效）。
+
 ## [0.16.6] - 2026-11-29
 
 0.16.5 production-code-quality-review 全面修复——confidence 语义切换 + 可观测性补全。

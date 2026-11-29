@@ -3,7 +3,7 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from slidex import SliderSolver, CaptchaProvider, ProviderElements
-from slidex.providers import ProviderRegistry
+from slidex.providers import ProviderRegistry, SolveResult
 from typing import Optional, Tuple
 
 
@@ -19,6 +19,7 @@ def cleanup_test_providers():
         "cleanup-tracking",
         "slide-failure-cleanup",
         "dispatch-fail",
+        "f015-retry",
     ]
     for name in test_providers:
         if name in ProviderRegistry._providers:
@@ -299,3 +300,121 @@ class TestProviderErrorHandling:
         assert success is False
         assert cookies is None
         assert solver._provider.slide_calls == 1
+
+
+class F015RetryProvider(CaptchaProvider):
+    """get_result 恒返回指定 upstream_code 的失败（0.16.7 rearm 接线验证）"""
+
+    name = "f015-retry"
+
+    def __init__(self, upstream_code="F015", rearm_ok=True):
+        super().__init__()
+        self.upstream_code = upstream_code
+        self.rearm = AsyncMock(return_value=rearm_ok)
+        self.get_result_calls = 0
+
+    async def detect(self, page):
+        return True
+
+    async def locate_elements(self, page):
+        return ProviderElements(
+            slider_btn=AsyncMock(),
+            slider_track=AsyncMock(),
+            bg_img=AsyncMock(),
+            piece_img=AsyncMock(),
+            track_width_px=260,
+            metadata={"slider_type": "jigsaw-captcha-js"},
+        )
+
+    async def extract_images(self, page, elements):
+        return b"fake_bg", b"fake_piece"
+
+    async def find_gap(self, bg_bytes, piece_bytes):
+        return 150, 0.8
+
+    async def perform_slide(self, page, elements, gap_x, trajectory, cdp_session=None):
+        pass
+
+    async def get_result(self, page, timeout_ms=5000):
+        self.get_result_calls += 1
+        return SolveResult(
+            success=False,
+            cookies=None,
+            error=f"rejected (upstream_code={self.upstream_code})",
+            verified=False,
+            upstream_code=self.upstream_code,
+            reason=self.upstream_code,
+        )
+
+    def validate_response(self, response):
+        return None
+
+
+class TestRearmAfterF015:
+    """0.16.7：F015 后 SDK 关弹窗 → 重武装全新挑战再重试（红线落地）。
+
+    实弹实证（2026-11-29 z.ai）：旧路径 F015 → slider gone → attempt 2 放弃
+    → legacy 兜底 → 300s manual wait 烧满预算 → 1002。
+    """
+
+    def _solver(self, provider):
+        """以闭包子类注入实例配置（registry 存类、solver 负责实例化）。"""
+        code, rearm_ok = provider.upstream_code, bool(provider.rearm.return_value)
+
+        class _P(F015RetryProvider):
+            name = "f015-retry"
+
+            def __init__(self):
+                super().__init__(upstream_code=code, rearm_ok=rearm_ok)
+
+        SliderSolver.register_provider("f015-retry", _P, detection_priority=1)
+        solver = SliderSolver(provider="f015-retry")
+        provider.rearm.return_value = rearm_ok
+        provider.upstream_code = code
+        return solver, solver._provider
+
+    @pytest.mark.asyncio
+    async def test_f015_triggers_rearm_and_retries(self):
+        solver, _ = self._solver(F015RetryProvider(upstream_code="F015"))
+        page = AsyncMock()
+        page.context.cookies = AsyncMock(return_value=[])
+        await solver._detect_and_init_provider(page)
+        provider = solver._provider
+        # 每轮失败后：第一次 _wait_slider=False（slider 已被 SDK 关掉）→
+        # rearm → 第二次 True（新挑战就绪）→ 进下一轮 attempt
+        solver._wait_slider = AsyncMock(side_effect=[False, True, False, True])
+        success, cookies = await solver._solve_with_provider(page)
+        assert success is False  # get_result 恒失败，但重试链路必须走通
+        assert provider.rearm.await_count == 2, (
+            f"F015 后必须重武装（attempt 2/3 各一次），got {provider.rearm.await_count}"
+        )
+        assert solver._wait_slider.await_count == 4
+        assert provider.get_result_calls == 3
+
+    @pytest.mark.asyncio
+    async def test_non_f015_failure_does_not_rearm(self):
+        """F001 风控类/无码失败：重拖只会追加风控样本，不得 rearm。"""
+        solver, _ = self._solver(F015RetryProvider(upstream_code="F001"))
+        page = AsyncMock()
+        page.context.cookies = AsyncMock(return_value=[])
+        await solver._detect_and_init_provider(page)
+        provider = solver._provider
+        solver._wait_slider = AsyncMock(return_value=False)
+        success, cookies = await solver._solve_with_provider(page)
+        assert success is False
+        provider.rearm.assert_not_awaited()
+        assert provider.get_result_calls == 1  # slider gone 即停
+
+    @pytest.mark.asyncio
+    async def test_rearm_failure_stops_retry(self):
+        """rearm 失败（如 start 元素不存在）→ 不再空转 attempt。"""
+        solver, _ = self._solver(F015RetryProvider(upstream_code="F015", rearm_ok=False))
+        page = AsyncMock()
+        page.context.cookies = AsyncMock(return_value=[])
+        await solver._detect_and_init_provider(page)
+        provider = solver._provider
+        solver._wait_slider = AsyncMock(return_value=False)
+        success, cookies = await solver._solve_with_provider(page)
+        assert success is False
+        assert provider.rearm.await_count == 1
+        assert provider.get_result_calls == 1  # 重武装失败即停，不进 attempt 2

@@ -75,6 +75,9 @@ _BG_IMG = "#aliyunCaptcha-img img, img#aliyunCaptcha-img"
 _PIECE_IMG = "img#aliyunCaptcha-puzzle, #aliyunCaptcha-puzzle img"
 _POPUP = "#aliyunCaptcha-window-popup, #aliyunCaptcha-window-float"
 _TEXT_BOX = "#aliyunCaptcha-sliding-text-box"
+# 「点击开始验证」入口（rearm 用，0.16.7）：验证失败后 SDK 关弹窗，
+# 重试前再点它拿全新挑战/新 cert。
+_CAPTCHA_TEXT = "#aliyunCaptcha-captcha-text"
 
 # 0.16.4：拖拽前视口越界守卫。CDP Input.dispatchMouseEvent 的坐标是**视口坐标**，
 # z.ai 登录页窄视口实证（2026-11-28）：knob 中心 y=584.9 > innerHeight=513，
@@ -95,6 +98,18 @@ _ENSURE_KNOB_VISIBLE_JS = """() => {
   const after = rect();
   return {x:after.x, y:after.y, width:after.width, height:after.height,
           vw:window.innerWidth, vh:window.innerHeight, scrolled:outside};
+}"""
+
+# 0.16.7 rearm 用：点击目标越出视口时先滚进来（同视口守卫语义）。
+_ENSURE_TEXT_VISIBLE_JS = """() => {
+  const el = document.getElementById('aliyunCaptcha-captcha-text');
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const iw = window.innerWidth || 0, ih = window.innerHeight || 0;
+  const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+  if (r.width && cx >= 0 && cx <= iw && cy >= 0 && cy <= ih) return {scrolled: false};
+  try { el.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
+  return {scrolled: true};
 }"""
 
 _SUCCESS_PAT = ("验证通过", "验证成功", "verification success", "verified")
@@ -433,6 +448,51 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 "knob_width_px": knob_width_px,
             },
         )
+
+    async def rearm(self, page: Page) -> bool:
+        """F015 位置类失败后的重武装（attach 模式，0.16.7）。
+
+        SDK 在 mouseup 判负后立即关闭弹窗；旧流程 attempt 2 定位不到 slider
+        直接放弃 → legacy 兜底 → 300s manual wait 烧满预算（2026-11-29 实弹
+        两次实证）。本方法是模块 docstring 红线「失败（F015）换 cert 并重置/
+        关闭弹窗——重试前必须重新武装」在 attach 模式的落地：真实鼠标事件再点
+        「点击开始验证」（SDK 不响应 JS click，0.16.4 实弹实证），必要时先
+        scrollIntoView（视口守卫同语义），等新挑战 knob 可见。
+
+        Returns:
+            True = 新挑战就绪（knob 可见，可进下一轮 attempt）；
+            False = 无法重武装（调用方按不可重试处理，走原停止路径）。
+        """
+        try:
+            # 弹窗已关，旧 challenge scope 可能已 detach——全部重新搜索
+            self._challenge_scope = None
+            targets = self._targets(page)
+            start, _ = await query_in_targets(targets, _CAPTCHA_TEXT)
+            if start is None:
+                logger.warning("[aliyun-captcha-js] rearm: captcha-text not found")
+                return False
+            # 越出视口先滚进来（0.16.4 视口守卫同语义——CDP 鼠标事件
+            # 落视口外 SDK 收不到）
+            try:
+                await start.evaluate(_ENSURE_TEXT_VISIBLE_JS)
+            except Exception:
+                pass  # evaluate 失败不阻断——bounding_box 仍可尝试直接点
+            box = await start.bounding_box()
+            if not box or box["width"] <= 0 or box["height"] <= 0:
+                logger.warning("[aliyun-captcha-js] rearm: captcha-text not visible")
+                return False
+            await page.mouse.click(
+                box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            )
+            knob, _ = await wait_in_targets(self._targets(page), _KNOB, timeout=10000)
+            if not knob:
+                logger.warning("[aliyun-captcha-js] rearm: knob not visible after re-trigger")
+                return False
+            logger.info("[aliyun-captcha-js] rearm ok: fresh challenge armed for retry")
+            return True
+        except Exception as e:
+            logger.warning(f"[aliyun-captcha-js] rearm failed: {e}")
+            return False
 
     async def extract_images(
         self, page: Page, elements: ProviderElements
