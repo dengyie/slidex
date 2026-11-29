@@ -240,27 +240,29 @@ class ProviderSolverMixin:
                     )
                     break
                 if attempt < self.PROVIDER_SLIDE_RETRIES:
-                    # 等前端 verifyRefresh/reset 完成（3s 附近），再进下一轮重定位
+                    # 0.16.7：F015（位置类）后 SDK 立即关弹窗——按 docstring 红线
+                    # 「失败换 cert 并重置弹窗，重试前必须重新武装」立即重触发全新
+                    # 挑战。rearm 内部已等 knob 可见，**不再走 legacy _wait_slider**
+                    # （其选择器 #nc_1_n1z/.btn_slide 永远匹配不到 aliyun knob，
+                    # 0.16.7 实弹实证：rearm ok 后被它判 False → 误停）。也不等
+                    # verifyRefresh 3s——弹窗已关，无 refresh 可等。F001 风控类
+                    # 不重武装（重拖只会追加风控样本）。
+                    up_code = getattr(result, "upstream_code", None) or ""
+                    if up_code == "F015" and hasattr(self._provider, "rearm"):
+                        logger.info(
+                            f"[{self.pure_user_id}] slider gone after F015 "
+                            "-> re-arming fresh challenge"
+                        )
+                        if await self._provider.rearm(page):
+                            continue  # 新挑战就绪，进下一轮 attempt
+                        logger.debug(f"[{self.pure_user_id}] rearm failed, stopping")
+                        break
+                    # 非 F015 原路径：等前端 verifyRefresh/reset 完成（3s 附近），
+                    # 再等 legacy 滑块回位
                     await page.wait_for_timeout(random.uniform(2800, 3600))
                     try:
                         if not await self._wait_slider(10.0):
-                            # 0.16.7：F015（位置类）后 SDK 立即关弹窗——按
-                            # docstring 红线「失败换 cert 并重置弹窗，重试前必须
-                            # 重新武装」重触发全新挑战。实弹 2 次实证不重武装
-                            # 的旧路径：slider gone → legacy → 300s manual wait
-                            # 烧满预算 → 1002。F001 风控类不重试（重拖只会
-                            # 追加风控样本）。
-                            up_code = getattr(result, "upstream_code", None) or ""
-                            if up_code == "F015" and hasattr(self._provider, "rearm"):
-                                logger.info(
-                                    f"[{self.pure_user_id}] slider gone after F015 "
-                                    "-> re-arming fresh challenge"
-                                )
-                                if await self._provider.rearm(page) and await self._wait_slider(10.0):
-                                    continue  # 新挑战就绪，进下一轮 attempt
-                            logger.debug(
-                                f"[{self.pure_user_id}] slider gone after retry wait, stopping"
-                            )
+                            logger.debug(f"[{self.pure_user_id}] slider gone after retry wait, stopping")
                             break
                     except Exception as e:
                         logger.debug(f"[{self.pure_user_id}] retry wait failed: {e}")

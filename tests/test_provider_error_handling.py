@@ -380,15 +380,18 @@ class TestRearmAfterF015:
         page.context.cookies = AsyncMock(return_value=[])
         await solver._detect_and_init_provider(page)
         provider = solver._provider
-        # 每轮失败后：第一次 _wait_slider=False（slider 已被 SDK 关掉）→
-        # rearm → 第二次 True（新挑战就绪）→ 进下一轮 attempt
-        solver._wait_slider = AsyncMock(side_effect=[False, True, False, True])
+        # F015 路径直接 rearm（内部已等 knob 可见），**不得**调用 legacy
+        # _wait_slider——其选择器匹配不到 aliyun knob，恒 False 会误停
+        # （0.16.7 实弹实证）。mock 恒 False 以证明路径不依赖它。
+        solver._wait_slider = AsyncMock(return_value=False)
         success, cookies = await solver._solve_with_provider(page)
         assert success is False  # get_result 恒失败，但重试链路必须走通
         assert provider.rearm.await_count == 2, (
             f"F015 后必须重武装（attempt 2/3 各一次），got {provider.rearm.await_count}"
         )
-        assert solver._wait_slider.await_count == 4
+        assert solver._wait_slider.await_count == 0, (
+            "F015 路径不得走 legacy _wait_slider（选择器不匹配 aliyun knob）"
+        )
         assert provider.get_result_calls == 3
 
     @pytest.mark.asyncio
