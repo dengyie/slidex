@@ -50,6 +50,7 @@ from slidex._trajectory import slide_end_hold_range
 from slidex._image_match import SliderImageMatcher
 from slidex._trajectory_pool import SliderTrajectoryPool
 from slidex._sanitize import sanitize_pure_user_id
+from slidex._filelock import file_lock
 from slidex.config import SlidexConfig
 from slidex._provider_mixin import ProviderSolverMixin
 from slidex._chromium_lifecycle import (
@@ -368,8 +369,13 @@ class SliderSolver(ProviderSolverMixin):
             telemetry_dir = Path(self._config.get_telemetry_dir())
             telemetry_dir.mkdir(parents=True, exist_ok=True)
             events_path = telemetry_dir / "events.jsonl"
-            with events_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            # 持锁写入（0.16.8）：产物清理会原子替换 events.jsonl
+            # （换 inode）。不持锁的话，open 旧 inode → 清理 replace →
+            # 本次写入落进已被 unlink 的旧 inode → 那几行凭空消失。
+            # 锁文件 inode 恒定，清理释放后写入方 open 到的是新 inode。
+            with file_lock(events_path):
+                with events_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except Exception as e:
             logger.debug(f"[{self.pure_user_id}] telemetry persist failed: {e}")
 

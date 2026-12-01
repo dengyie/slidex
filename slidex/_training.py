@@ -61,9 +61,8 @@ class TrainingCollector:
         self._uploader: Optional[asyncio.Task] = None
         self._upload_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=1000)
         self._db_path: Optional[Path] = None
-        # 上传配置（env，惰性读）：OpenList mesh 端点 + app-slidex 凭据
-        self._upload_token: Optional[str] = None
-        self._token_expire = 0.0
+        # mango-drive 共享客户端（0.16.8 抽出，见 _mangodrive.py）
+        self._md_client: Optional[Any] = None
 
     # ── 生命周期 ──────────────────────────────────────────────
 
@@ -251,31 +250,13 @@ class TrainingCollector:
                 shutil.rmtree(attempt_dir, ignore_errors=True)
                 self._mark_uploaded(attempt_id)
 
-    @staticmethod
-    def _http_json(url: str, *, method: str = "POST", headers: Dict[str, str] = None,
-                   payload: Optional[bytes] = None, timeout: int = 30) -> Dict[str, Any]:
-        """标准库 HTTP（项目惯例：solver/pigeonw 同款 urllib），避免引入新依赖。"""
-        import urllib.request
-        import urllib.error
-        req = urllib.request.Request(url, data=payload, method=method, headers=headers or {})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
-        return json.loads(body.decode("utf-8")) if body else {}
-
-    @staticmethod
-    def _http_put(url: str, *, headers: Dict[str, str], payload: bytes,
-                  timeout: int = 30) -> int:
-        import urllib.request
-        req = urllib.request.Request(url, data=payload, method="PUT", headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status
-
     async def _upload_attempt(self, base_url: str, attempt_dir: Path) -> bool:
         if not attempt_dir.exists():
             return True  # 已被淘汰/已传，视为成功
         loop = asyncio.get_running_loop()
         # 阻塞 IO 丢线程池，不占事件循环
-        token = await loop.run_in_executor(None, self._fetch_token, base_url)
+        client = self._upload_client(base_url)
+        token = await loop.run_in_executor(None, client._fetch_token)
         if not token:
             return False
         remote_dir = f"{os.environ.get('SLIDEX_TRAINING_UPLOAD_PATH', '/training')}/{attempt_dir.name}"
@@ -283,56 +264,25 @@ class TrainingCollector:
             fp = attempt_dir / name
             if not fp.exists():
                 continue
-            status = await loop.run_in_executor(
+            ok = await loop.run_in_executor(
                 None,
-                lambda fp=fp: self._http_put(
-                    f"{base_url}/api/fs/put",
-                    headers={
-                        "Authorization": token,
-                        "File-Path": f"{remote_dir}/{name}",
-                        "Content-Type": "application/octet-stream",
-                    },
-                    payload=fp.read_bytes(),
-                ),
+                lambda fp=fp: client.put_file(f"{remote_dir}/{name}", fp),
             )
-            if status != 200:
-                logger.debug(f"training: put {name} -> {status}")
+            if not ok:
+                logger.debug(f"training: put {name} failed")
                 return False
         return True
 
-    def _fetch_token(self, base_url: str) -> Optional[str]:
-        now = time.time()
-        if self._upload_token and now < self._token_expire:
-            return self._upload_token
-        user = os.environ.get("SLIDEX_TRAINING_UPLOAD_USER", "app-slidex")
-        pwd_file = os.environ.get("SLIDEX_TRAINING_UPLOAD_PASS_FILE")
-        password = ""
-        if pwd_file:
-            try:
-                password = Path(pwd_file).read_text(encoding="utf-8").strip()
-            except Exception as e:
-                logger.debug(f"training: read pass file failed: {e}")
-        if not password:
-            password = os.environ.get("SLIDEX_TRAINING_UPLOAD_PASS", "")
-        if not password:
-            logger.debug("training: no upload credentials, skip upload")
-            return None
-        try:
-            data = self._http_json(
-                f"{base_url}/api/auth/login",
-                headers={"Content-Type": "application/json"},
-                payload=json.dumps({"username": user, "password": password}).encode("utf-8"),
-            )
-        except Exception as e:
-            logger.debug(f"training: login error: {e}")
-            return None
-        token = (data.get("data") or {}).get("token")
-        if not token:
-            logger.debug(f"training: login failed: {data.get('message')}")
-            return None
-        self._upload_token = token
-        self._token_expire = now + 3600 * 12
-        return token
+    def _upload_client(self, base_url: str):
+        """共享 mango-drive 客户端（0.16.8 抽出，见 _mangodrive.py）——
+        token 缓存随实例走，避免每次上传重新登录。"""
+        client = getattr(self, "_md_client", None)
+        if client is None:
+            from slidex._mangodrive import MangoDriveClient
+            client = MangoDriveClient(base_url)
+            self._md_client = client
+        return client
+
 
     def _mark_uploaded(self, attempt_id: str) -> None:
         if self._db_path is None or not self._db_path.exists():

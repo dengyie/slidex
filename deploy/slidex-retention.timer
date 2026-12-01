@@ -1,0 +1,14 @@
+[Unit]
+Description=run slidex artifact retention cleanup daily (03:40)
+
+[Timer]
+# 每天 03:40 跑一轮。挑这个点是因为凌晨求解流量最低（实测 z.ai 注册
+# 链路多在 00:00-03:00 跑），清理的磁盘 IO 不与求解抢资源。
+OnCalendar=*-*-* 03:40:00
+# 错过的（关机/停机）在开机后补跑一次
+Persistent=true
+# 随机延迟最多 5 分钟，避免整点扎堆
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

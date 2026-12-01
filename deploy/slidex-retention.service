@@ -1,0 +1,20 @@
+[Unit]
+Description=slidex artifact retention cleanup (archive cold artifacts to mango-drive)
+Documentation=file:///opt/slidex-captcha/CHANGELOG.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/slidex-captcha
+# 与 slidex-captcha.service 共用同一份 env（上传凭据在里面）
+EnvironmentFile=/etc/slidex-captcha.env
+Environment=PYTHONUNBUFFERED=1
+# 超热窗口的产物：先传 mango-drive，传成功才删本地。传失败保留本地。
+ExecStart=/opt/slidex-captcha/.venv/bin/python -m slidex.scripts.cleanup_artifacts
+# 清理是 IO 任务，别跟求解抢资源
+Nice=10
+IOSchedulingClass=idle
+# 超 10 分钟未完成视为卡死（网络挂起）
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

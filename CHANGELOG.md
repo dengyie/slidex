@@ -1,5 +1,83 @@
 # Changelog
 
+## [0.16.8] - 2026-12-01
+
+产物保留策略：热窗口 + 冷数据归档到 mango-drive——终结磁盘只增不减。
+
+### Added
+- **`slidex/_retention.py`**（新）：产物保留管理器。四类产物按「7 天热
+  窗口」处理，超窗的**先传 mango-drive，传成功才删本地**：
+  - `debug_screenshots/`：失败现场 PNG。归档按**文件名内嵌时间戳**归日
+    （`_YYYYMMDD_HHMMSS[_ffffff].png`，兼容两种历史格式），**不用
+    mtime**——mtime 会被 scp/rsync 改写，文件名里的采集时刻才权威。
+  - `telemetry/events.jsonl`：append-only 全量事件流（线上 4.0MB /
+    11186 行，从不轮转）。按行内 `timestamp` 归日切分，历史日整日归档，
+    窗口内行**原地保留**——重写走 `临时文件 + os.replace` 原子换名，
+    中途崩溃不丢尾部。
+  - `telemetry/<run_id>.json`：per-run 摘要，按 mtime 超窗归档。
+  - `training/<attempt>/`：孤儿样本兜底（正常链路上传成功即删本地，
+    mango-drive 不可达时会堆积），先传后删。
+- **`slidex/_mangodrive.py`**（新）：mango-drive（OpenList）上传客户端。
+  从 `_training.py` 抽出登录/PUT 逻辑，训练上传与产物归档共用同一份
+  实现——两端各写一份迟早漂移（鉴权头、路径前缀、错误语义不一致会
+  静默丢文件）。契约：任何失败**返回 False 不抛异常**；缺凭据直接跳过。
+- **`slidex/_filelock.py`**（新）：跨进程文件锁（`fcntl.flock`）。保护
+  append-only 文件的重写——见下方「并发安全」条。无 `fcntl` 平台降级
+  为无锁（best-effort），**绝不抛异常**。
+- **`slidex/scripts/cleanup_artifacts.py`**（新）：清理 CLI。
+  `--dry-run`（只报不删）/ `--hot-days` / `--no-upload` / `--json`。
+  退出码 1 = 有批次出错。
+- **`deploy/slidex-retention.service` + `.timer`**（新）：每日 03:40
+  跑一轮（凌晨求解流量最低，不与求解抢 IO）。`Persistent=true` 补跑、
+  `RandomizedDelaySec=300` 避扎堆、`Nice=10` + `IOSchedulingClass=idle`。
+  **独立 systemd 单元，不进求解主链路**——清理出问题绝不能影响求解。
+
+### Changed
+- **`slidex/_training.py`**：`_http_json`/`_http_put`/`_fetch_token` 三个
+  私有方法删除，改调 `_mangodrive.MangoDriveClient`；token 缓存移到客户
+  端实例（随 TrainingCollector 生命周期），上传路径与鉴权语义不变。
+- **`slidex/solver.py`**：`_write_telemetry_record` 写 `events.jsonl` 前
+  取 `events.jsonl.lock` 排他锁（原因见「并发安全」）。
+
+### Concurrent safety（并发安全，上线前自审抓出并修复）
+**`events.jsonl` 重写会丢行**：`os.replace` 换的是 **inode**——若求解
+进程在替换前 open 了旧 inode、替换后才写入，那几行会写进已被 unlink
+的旧 inode，**凭空消失**。清理脚本与求解服务是两个独立进程，竞态窗口
+真实存在（清理每日 03:40 跑，但求解流量并非只在白天）。
+
+修法：写入方（`solver._write_telemetry_record`）与清理方
+（`retention.cleanup_events`）共用 `events.jsonl.lock` 的 `flock`。
+锁文件 inode 恒定 → 清理释放后写入方 open 到的是**新 inode**，行不丢。
+锁只包住「open + 一次写」/「读 + 替换」，毫秒级，不阻塞求解。
+
+### Core discipline（核心纪律，有对应用例）
+1. **上传失败 → 本地一个都不删**。这些是 F015 排查的原始证据，丢了就
+   再也复现不了。
+2. 上传成功但本地删除失败 → 下轮重试（远端同名覆盖，幂等）。
+3. 单批异常被吞进 `report.errors`，不影响其他批次；退出码非 0 让 timer
+   看得出失败。
+4. **不上传就绝不删**（`--no-upload` 保留本地）——没有远端副本就删本地
+   等于丢证据，与纪律 1 同源。
+
+### Context
+- 2026-12-01 线上体检：站点 `/` 磁盘 **91% 已用（3.5G 可用）**。slidex
+  自身占用不大（`/opt/slidex-captcha` 402M、`/root/.slidex` 21M），
+  但 `debug_screenshots` 已攒 93 张 17MB（11-21→11-30，**从无清理
+  策略**）、`events.jsonl` 4MB 从不轮转 —— **只增不减**。
+- 同次体检发现：journald 被 `/etc/systemd/journald.conf.d/size-limit.conf`
+  的 `SystemMaxUse=200M` 卡住（实测已用 207M），**历史日志已被持续淘汰**
+  ——11-29 的 F015/rearm 实弹证据已从 journal 消失，保留窗口只剩 ~14h。
+  （属运维配置问题，非 slidex 代码问题，另行处理。）
+
+### Tests
+- 新增 `tests/test_retention.py`（17 例）+ `tests/test_mangodrive.py`
+  （7 例）+ `tests/test_filelock.py`（5 例），共 29 例，覆盖：上传成功即删 /
+  **上传失败保留** / 热窗口不碰 / events 按天切分与行保留 / 解析不出的行
+  不丢 / 训练孤儿先传后删 / 关闭上传保留本地 / dry-run 不删 / 单批异常
+  不影响其他批 / token 复用 / 缺凭据与 HTTP 异常均返回 False /
+  **锁互斥 + replace 后并发写入不丢行**。
+- 全量回归 **1429 passed / 20 skipped**（原基线 1400）。
+
 ## [0.16.7] - 2026-11-29
 
 F015 后重武装全新挑战（attach 模式红线落地）——终结「失败烧满预算」。
