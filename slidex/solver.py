@@ -354,6 +354,20 @@ class SliderSolver(ProviderSolverMixin):
         elif event == "slide_result":
             self._telemetry_summary["slide_code"] = payload.get("slide_code")
 
+        # 0.16.9：provider_* 事件落盘。此前只有 _emit_step 与 _finalize_telemetry
+        # 写 events.jsonl，provider_selected / provider_locate_failed /
+        # provider_detect_failed / provider_result 等**从不落盘**——线上只能看到
+        # solver_step 与 solve_summary 两类事件，导致「检测失败」与「provider 求解
+        # 失败」在 events.jsonl 里无法区分（2026-11-30 z.ai 17 连败取证被这个
+        # 盲区拖了很久，只能靠 debug 截图 + 调用方日志倒推）。
+        # 这些事件正是 provider 链路的诊断依据，必须可持久化检索。
+        if event.startswith("provider_") or event in (
+            "distance_detected",
+            "slide_punish_stop",
+            "slide_result",
+        ):
+            self._write_telemetry_record(entry)
+
         callback = self._config.on_risk_log_update
         if callback:
             try:
@@ -902,12 +916,72 @@ class SliderSolver(ProviderSolverMixin):
                         "skipping legacy ceremony, entering passive recovery"
                     )
                     return await self._fallback_or_fail(verify_url)
+                # 0.16.9：provider 选中但失败时，**legacy 路径对 aliyun 形态是
+                # 死路**——legacy 选择器（#nc_1_n1z / .nc_iconfont / .btn_slide /
+                # .sm-btn）永远匹配不到 aliyunCaptcha 的 knob，落下去只会
+                # slider_wait failed reason=slider_not_found → 300s manual_wait
+                # 烧满预算（2026-11-30 z.ai 17 连败实证：每轮白等 50~90s 且
+                # 从不恢复）。
+                # 判据：provider 是 aliyun 形态（它自己报过 expired / locate
+                # 失败于 knob），且页面上 legacy 选择器一个都没有 → 落 legacy
+                # 纯属浪费预算，直接进被动恢复。
+                if await self._legacy_path_is_useless():
+                    logger.warning(
+                        f"[{self.pure_user_id}] legacy selectors cannot match this "
+                        f"challenge ({self._provider.name}) — skipping legacy ceremony"
+                    )
+                    self._emit_step("legacy", "slider_wait", "skipped", reason="legacy_selectors_unmatched")
+                    return await self._fallback_or_fail(verify_url)
                 logger.warning(f"[{self.pure_user_id}] provider mode failed, falling back to legacy")
             else:
                 logger.warning(f"[{self.pure_user_id}] provider detection failed, using legacy mode")
 
         # ── Legacy 模式：硬编码选择器 + 录制轨迹 ──
         return await self._run_legacy_solve_loop(verify_url)
+
+    async def _legacy_path_is_useless(self) -> bool:
+        """页面上的挑战形态与 legacy 选择器不匹配 → 落 legacy 是纯浪费。
+
+        0.16.9：legacy 选择器（#nc_1_n1z / .nc_iconfont / .btn_slide /
+        .sm-btn）属于**经典 AWSC nc.js 产品**，与 aliyunCaptcha.js 弹窗拼图是
+        两个不同产品——两者 DOM 永不共存（provider docstring 已明示）。
+        所以判据用**页面形态**而不是 provider 名字：
+          - legacy 选择器一个都匹配不上，且
+          - aliyunCaptcha 弹窗/knob 在页面上
+        → legacy 必然失败，落下去只是白烧预算。
+
+        0.16.9 实测形态（2026-11-30 z.ai 17 连败）：provider 选中 aliyun →
+        locate 失败 → 落 legacy → slider_wait failed reason=slider_not_found
+        → 300s manual_wait 烧满预算。
+        """
+        if self.page is None:
+            return False
+        selectors = getattr(self, "selectors", None) or DEFAULT_SELECTORS
+        legacy_sels = [
+            selectors.get("slider_btn", ""),
+            *selectors.get("slider_alt", ()),
+        ]
+        legacy_sels = [s for s in legacy_sels if s]
+        if not legacy_sels:
+            return False
+        try:
+            shape = await self.page.evaluate(
+                "(sels) => ({"
+                " legacy_hits: sels.filter(s => { try { return !!document.querySelector(s); }"
+                " catch (e) { return false; } }),"
+                " aliyun_present: !!document.querySelector("
+                "'#aliyunCaptcha-window-popup, #aliyunCaptcha-window-float,"
+                " #aliyunCaptcha-sliding-slider, #aliyunCaptcha-sliding-body')"
+                "})",
+                legacy_sels,
+            )
+        except Exception:
+            return False
+        if not isinstance(shape, dict):
+            return False
+        if shape.get("legacy_hits"):
+            return False
+        return bool(shape.get("aliyun_present"))
 
     async def _run_legacy_solve_loop(self, verify_url: str):
         """Legacy 求解循环 — 录制回放 + 数学生成 + 重试"""

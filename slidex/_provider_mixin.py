@@ -110,6 +110,51 @@ class ProviderSolverMixin:
             result = None
             # 一次 solve 只建一个 GestureSession；环内每次 attempt 先 next 再只播 plan。
             for attempt in range(1, self.PROVIDER_SLIDE_RETRIES + 1):
+                # 0. 过期挑战前置检查（0.16.9）
+                #
+                # 2026-11-30 z.ai 17 连败取证：挑战会话 10s 过期（z.ai 配置
+                # timeout=1e4），调用方给人工 30s 窗口 → slidex 接手时挑战已死。
+                # 过期态 detect() 仍命中 popup → provider 被选中 → locate 抛
+                # "knob not found" → 落 legacy 路径（选择器永远匹配不到 aliyun
+                # knob）→ slider_not_found → 300s manual_wait 烧满预算。
+                #
+                # 这里在**定位之前**识别过期并恢复（关弹窗 → 重武装新挑战），
+                # 杜绝徒劳拖拽与 legacy 空转。
+                #
+                # attempt 1 也要查：过期挑战是**接手即过期**（人工 30s 窗口 >
+                # 挑战 10s 寿命），等 locate 抛错再判会白等一轮定位超时
+                # （locate_elements 内部等 knob 可见要 10s）。代价只是一次
+                # evaluate（读一次快照），换来的是过期态立即进恢复。
+                #
+                # 判据必须是**严格 True**：provider 若没有实现 is_expired（或
+                # 用 Mock 替身），返回值可能是 Mock/AsyncMock 这类 truthy
+                # 对象——把它当"已过期"会误关弹窗、误停求解。
+                expired = False
+                is_expired = getattr(self._provider, "is_expired", None)
+                if callable(is_expired):
+                    try:
+                        expired = (await is_expired(page)) is True
+                    except Exception as e:
+                        logger.debug(f"[{self.pure_user_id}] expired check failed: {e}")
+                if expired:
+                    self._emit_telemetry_event(
+                        "provider_challenge_expired",
+                        provider_name=self._provider.name,
+                        attempt=attempt,
+                    )
+                    recover_expired = getattr(self._provider, "recover_expired", None)
+                    if attempt < self.PROVIDER_SLIDE_RETRIES and callable(recover_expired):
+                        logger.warning(
+                            f"[{self.pure_user_id}] challenge expired "
+                            f"(attempt {attempt}) -> closing popup and re-arming"
+                        )
+                        if await recover_expired(page):
+                            continue  # 新挑战就位，进下一轮 attempt
+                        logger.debug(
+                            f"[{self.pure_user_id}] expired challenge recovery failed, stopping"
+                        )
+                    break
+
                 # 1. 定位元素
                 try:
                     elements = await self._provider.locate_elements(page)
@@ -123,6 +168,33 @@ class ProviderSolverMixin:
                     self._emit_telemetry_event(
                         "provider_locate_failed", provider_name=self._provider.name, reason=str(e)
                     )
+                    # 0.16.9：locate 失败可能是**过期**导致的（knob 被 SDK 移除）。
+                    # 过期态下 legacy 路径必然失败（选择器不匹配 aliyun knob），
+                    # 必须就地恢复而不是落 legacy 烧预算。
+                    # 同样要求严格 True（Mock 替身返回 truthy 对象不得误判）。
+                    is_expired = getattr(self._provider, "is_expired", None)
+                    expired = False
+                    if callable(is_expired):
+                        try:
+                            expired = (await is_expired(page)) is True
+                        except Exception:
+                            expired = False
+                    if expired:
+                        self._emit_telemetry_event(
+                            "provider_challenge_expired",
+                            provider_name=self._provider.name,
+                            attempt=attempt,
+                            detected_at="locate_failed",
+                        )
+                        logger.warning(
+                            f"[{self.pure_user_id}] locate failed because challenge "
+                            f"expired (attempt {attempt}) -> recovering"
+                        )
+                        recover_expired = getattr(self._provider, "recover_expired", None)
+                        if attempt < self.PROVIDER_SLIDE_RETRIES and callable(recover_expired):
+                            if await recover_expired(page):
+                                continue  # 新挑战就位，进下一轮 attempt
+                        break
                     return False, None
                 if not elements:
                     logger.warning(f"[{self.pure_user_id}] elements not found (attempt {attempt})")

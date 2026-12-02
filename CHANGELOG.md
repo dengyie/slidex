@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.16.9] - 2026-12-02
+
+过期挑战识别与就地恢复——终结「挑战已过期却还在徒劳拖拽 + 300s 白烧预算」。
+
+### 背景（11-30 z.ai 17 连败根因）
+
+z.ai 生产配置 `initAliyunCaptcha({... timeout: 1e4 ...})` —— 挑战寿命 **10s**；
+而调用方 `~/.zfind/slider_remote.py` 给人工 **30s** 窗口
+（`ZAI_SLIDER_MANUAL_WAIT`）。**人工窗口 > 挑战寿命 ⇒ 接手时挑战必然已过期。**
+
+SDK 源码（`g.alicdn.com/captcha-frontend/dynamicJS/3.29.0/pe.089.*.js`）实证：
+- 超时文案 key = `OVERTIME_TIP`「验证超时，请关闭后重试」（popup 模式）/
+  `OVERTIME_TIP_BOX`「验证超时，请点击重试」（embed 模式）；
+- `overTime` 分支执行 `nY(nq("#aliyunCaptcha-btn-refresh"))` → **刷新按钮被从 DOM 移除**；
+- 滑块 knob 同时被移除 → DOM 只剩 `#aliyunCaptcha-btn-close`。
+
+于是 slidex 附加到一个**死挑战**上：`locate_elements` 找不到 knob → 落进
+legacy 路径，而 legacy 选择器（`#nc_1_n1z` / `.btn_slide` 等）**永远不可能命中
+aliyun 的 knob** → 300s `manual_wait` 白烧预算。
+
+### Added
+- **`slidex/providers/aliyun_captcha_js.py`**：过期态识别与恢复原语
+  - `_EXPIRED_STATE_JS`：一次性快照 `popup / knob / sliding_text /
+    sliding_text_box / error_tip / captcha_text / btn_refresh / btn_close / bg_src`。
+  - `_looks_expired(state)`：文本标记（`验证超时` / `超时，请` / `请关闭后重试` /
+    `请点击重试` / 英文 `timed out` / `close and retry` / `click to retry`）**或**
+    结构特征 `弹窗可见 ∧ knob 缺失 ∧ 刷新按钮缺失`。
+  - `read_challenge_state(page)` / `is_expired(page)` / `close_popup(page)` /
+    `recover_expired(page)`。
+  - **安全护栏**：结构判据要求 **knob 与刷新按钮同时缺失**才判过期——仅
+    knob 缺失不足以判定（仍在初始化的弹窗同样没有 knob，会被误判 → 误关弹窗）。
+  - 恢复入口只能是「关弹窗 → 重新武装」：超时时刷新按钮**已被移除**，
+    点刷新是无效动作。
+- **`tests/test_expired_challenge.py`**（新，24 例 5 类）：过期态判定（含
+  「knob 缺失但刷新在位 ≠ 过期」回归）、恢复原语、provider 接线、
+  legacy 短路、telemetry 落盘。
+
+### Changed
+- **`slidex/_provider_mixin.py`**：provider 链**每次尝试前**先查过期
+  （含第 1 次——过期是「接手即过期」，不是重试后才过期），命中则
+  `provider_challenge_expired` 事件 + `recover_expired()` 就地恢复并重试；
+  `locate_elements` 异常分支同样带过期检查（`detected_at="locate_failed"`）。
+  判定用 `getattr(..., None)` + `callable()` + **严格 `is True`**——`AsyncMock`
+  等真值型 mock 不会被误判成过期。
+- **`slidex/solver.py`**：provider 失败后**不再盲落 legacy**。新增
+  `_legacy_path_is_useless()`——按 **DOM 形状**判定（legacy 选择器全部落空
+  ∧ 页面存在 aliyun 挑战 DOM），命中则跳过 legacy 仪式直接走被动恢复，
+  不再烧 300s 人工窗口。判定刻意**不依赖 provider 名字**。
+- **`slidex/solver.py::_emit_telemetry_event`**：`provider_*` 事件（及
+  `distance_detected` / `slide_punish_stop` / `slide_result`）**落盘**
+  `events.jsonl`。此前只有 `solver_step` 与 `solve_summary` 落盘，导致
+  「检测失败」与「provider 求解失败」在 events.jsonl 里**无法区分**
+  （实测本地 23633 条 `solver_step` + 659 条 `solve_summary`，provider 事件 **0** 条）。
+
 ## [0.16.8] - 2026-12-01
 
 产物保留策略：热窗口 + 冷数据归档到 mango-drive——终结磁盘只增不减。

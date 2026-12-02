@@ -78,6 +78,88 @@ _TEXT_BOX = "#aliyunCaptcha-sliding-text-box"
 # 「点击开始验证」入口（rearm 用，0.16.7）：验证失败后 SDK 关弹窗，
 # 重试前再点它拿全新挑战/新 cert。
 _CAPTCHA_TEXT = "#aliyunCaptcha-captcha-text"
+# 0.16.9：SDK 权威按钮 id（dynamicJS/3.29.0/pe.089.*.js 反编译实证）。
+# 旧 _REFRESH_JS 用 `[id*="refresh" i]` 模糊匹配——能命中 #aliyunCaptcha-btn-refresh，
+# 但也会误命中无关节点；精确 id 优先，模糊匹配留作兜底。
+_BTN_REFRESH = "#aliyunCaptcha-btn-refresh"
+_BTN_CLOSE = "#aliyunCaptcha-btn-close"
+
+# 0.16.9：过期挑战的权威判定（SDK 源码 + 生产截图双重实证）。
+#
+# 根因（2026-11-30 z.ai 17 连败取证）：z.ai 的 initAliyunCaptcha 配置
+# `timeout: 1e4`——**挑战会话 10s 过期**；调用方 ~/.zfind/slider_remote.py
+# 给人工 30s 窗口（ZAI_SLIDER_MANUAL_WAIT），人工接手时挑战早已死。
+# SDK 判定超时后（dynamicJS nQ()：`Date.now()-initialRequestTime>12e5`，
+# 且 z.ai 传 timeout=1e4）：
+#   - 错误文案 key = OVERTIME_TIP（popup 模式「验证超时，请关闭后重试」）
+#     / OVERTIME_TIP_BOX（embed 模式「验证超时，请点击重试」）
+#   - **nY(nq("#aliyunCaptcha-btn-refresh")) 把刷新按钮从 DOM 移除**
+#   - knob（#aliyunCaptcha-sliding-slider）被移除（生产截图：
+#     zai-cdp_slider_not_found_20261130_021434.png 显示弹窗在、图在、
+#     文案「验证超时，请关闭后重试」、**无 🔄 刷新按钮**、只有 X）
+#   - 只剩 #aliyunCaptcha-btn-close
+#
+# 于是旧流程：detect() 仍命中 popup → provider 被选中 → locate_elements()
+# 抛 "slider knob not found" → _solve_with_provider 返回 False → 落 legacy
+# 路径（选择器 #nc_1_n1z/.btn_slide/.sm-btn **永远匹配不到 aliyun knob**）
+# → slider_wait failed reason=slider_not_found → 300s manual_wait 烧满预算。
+#
+# 修复：过期态必须**在 locate 之前**识别出来，走「关弹窗 → 重武装 → 新挑战」，
+# 绝不徒劳拖拽、绝不落 legacy。
+_EXPIRED_TIP_MARKERS = (
+    "验证超时",   # OVERTIME_TIP    「验证超时，请关闭后重试」
+    "超时，请",    # 生产截图口径（UI 文案可能裁掉「验证」二字）
+    "请关闭后重试",
+    "请点击重试",
+    "timed out",
+    "close and retry",
+    "click to retry",
+)
+
+# 过期态快照：一次性把「弹窗在不在 / knob 在不在 / 文案 / 刷新按钮 /
+# 关闭按钮 / 素材 src」读回来。单独 evaluate 一次即可拿全，避免多次
+# query_selector 往返。
+_EXPIRED_STATE_JS = """() => {
+  const q = s => document.querySelector(s);
+  const vis = e => { if (!e) return false;
+    const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && cs.display !== 'none'
+           && cs.visibility !== 'hidden'; };
+  const txt = s => { const e = q(s); return e ? (e.textContent || '').trim() : null; };
+  const bg = q('#aliyunCaptcha-img img, img#aliyunCaptcha-img');
+  const popup = q('#aliyunCaptcha-window-popup, #aliyunCaptcha-window-float');
+  return {
+    popup_present: !!popup,
+    popup_visible: vis(popup),
+    knob_present: !!q('#aliyunCaptcha-sliding-slider'),
+    knob_visible: vis(q('#aliyunCaptcha-sliding-slider')),
+    sliding_text: txt('#aliyunCaptcha-sliding-text'),
+    sliding_text_box: txt('#aliyunCaptcha-sliding-text-box'),
+    error_tip: txt('#aliyunCaptcha-errorTip'),
+    captcha_text: txt('#aliyunCaptcha-captcha-text'),
+    btn_refresh_present: !!q('#aliyunCaptcha-btn-refresh'),
+    btn_refresh_visible: vis(q('#aliyunCaptcha-btn-refresh')),
+    btn_close_present: !!q('#aliyunCaptcha-btn-close'),
+    btn_close_visible: vis(q('#aliyunCaptcha-btn-close')),
+    bg_src: bg ? (bg.getAttribute('src') || '') : '',
+  };
+}"""
+
+# 关闭过期弹窗：点 SDK 自己的关闭按钮（#aliyunCaptcha-btn-close）。
+# 不自己造遮罩/模拟 ESC——SDK 的 close 按钮带完整清理逻辑（移除弹窗 DOM、
+# 复位实例），自己模拟容易留半状态弹窗（SDK 源码注释：半状态弹窗会让
+# 新实例出图失败）。
+_CLOSE_POPUP_JS = """() => {
+  const q = s => document.querySelector(s);
+  const b = q('#aliyunCaptcha-btn-close');
+  if (b) { b.click(); return 'btn-close'; }
+  // 兜底：弹窗级 close 类名（SDK 模板里 aliyunCaptcha-top 内的 option span）
+  const alt = [...document.querySelectorAll('[id*="close" i], [class*="close" i]')]
+    .filter(e => { const r = e.getBoundingClientRect();
+                   return r.width > 3 && r.height > 3; })[0];
+  if (alt) { alt.click(); return (alt.id || alt.className || '').toString().slice(0, 40); }
+  return null;
+}"""
 
 # 0.16.4：拖拽前视口越界守卫。CDP Input.dispatchMouseEvent 的坐标是**视口坐标**，
 # z.ai 登录页窄视口实证（2026-11-28）：knob 中心 y=584.9 > innerHeight=513，
@@ -414,6 +496,124 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
                 logger.debug(f"expand click hit: {hit}")
                 return True
         return False
+
+    # ── 过期挑战识别与恢复（0.16.9）────────────────────────────────────────
+
+    @staticmethod
+    def _looks_expired(state: Optional[Dict[str, Any]]) -> bool:
+        """过期态判定：文案命中 OVERTIME_TIP 口径，或「弹窗在 + knob 没了 + 刷新按钮也没了」。
+
+        两条判据互补：
+        - 文案判据（权威）：SDK 超时后写 OVERTIME_TIP「验证超时，请关闭后重试」。
+        - 结构判据（兜底）：过期时 SDK **同时**移除 knob 与刷新按钮
+          （源码 nQ(): `e && nY(nq("#aliyunCaptcha-btn-refresh"))`）。
+          两条结构信号缺一不可——弹窗**刚渲染还没填 knob** 时同样「没有 knob」，
+          单看 knob 会把加载中的弹窗误判成过期（那会导致误关弹窗）。
+          刷新按钮在活态是常驻的（SDK 模板 eF 里就带
+          `<button id="aliyunCaptcha-btn-refresh">`），只在超时时被移除，
+          所以「knob 无 + 刷新无」是过期态的可靠结构指纹。
+        """
+        if not state:
+            return False
+        for key in ("sliding_text", "sliding_text_box", "error_tip", "captcha_text"):
+            text = (state.get(key) or "").strip()
+            if not text:
+                continue
+            low = text.lower()
+            for marker in _EXPIRED_TIP_MARKERS:
+                if marker in text or marker in low:
+                    return True
+        # 结构判据：弹窗可见、knob 没了、刷新按钮也没了 → 过期
+        if state.get("popup_visible") and not state.get("knob_present"):
+            if not state.get("btn_refresh_present"):
+                # 排除「验证通过」——通过后 SDK 也会收走 knob，但文案是「验证通过」
+                text = " ".join(
+                    (state.get(k) or "") for k in
+                    ("sliding_text", "sliding_text_box", "error_tip", "captcha_text")
+                )
+                if "验证通过" not in text and "verification success" not in text.lower():
+                    return True
+        return False
+
+    async def read_challenge_state(self, page: Page) -> Optional[Dict[str, Any]]:
+        """读一次挑战态快照（弹窗/knob/文案/按钮/素材 src）。"""
+        targets = self._targets(page)
+        for target in targets:
+            try:
+                state = await target.evaluate(_EXPIRED_STATE_JS)
+            except Exception as exc:  # noqa: BLE001 - 目标可能已 detach
+                logger.debug(f"[aliyun-captcha-js] state read failed: {exc}")
+                continue
+            if isinstance(state, dict) and state.get("popup_present"):
+                return state
+        return None
+
+    async def is_expired(self, page: Page) -> bool:
+        """挑战是否已过期（超时不可拖）。"""
+        state = await self.read_challenge_state(page)
+        expired = self._looks_expired(state)
+        if expired:
+            logger.warning(
+                "[aliyun-captcha-js] challenge EXPIRED (overtime tip / knob removed): "
+                f"text={state.get('sliding_text_box') or state.get('sliding_text')!r}"
+            )
+        return expired
+
+    async def close_popup(self, page: Page) -> bool:
+        """点 SDK 自己的关闭按钮关掉过期弹窗（0.16.9）。
+
+        SDK 超时后文案就是「验证超时，请关闭后重试」——官方指引就是关掉重来。
+        用 SDK 自己的 #aliyunCaptcha-btn-close（带完整清理逻辑），不自己造
+        半状态弹窗（SDK 源码注释：半状态弹窗会让新实例出图失败）。
+        """
+        targets = self._targets(page)
+        for target in targets:
+            try:
+                hit = await target.evaluate(_CLOSE_POPUP_JS)
+            except Exception as exc:  # noqa: BLE001 - 目标可能已 detach
+                logger.debug(f"[aliyun-captcha-js] close popup failed: {exc}")
+                continue
+            if hit:
+                logger.info(f"[aliyun-captcha-js] closed expired popup via {hit}")
+                return True
+        logger.warning("[aliyun-captcha-js] close popup: close button not found")
+        return False
+
+    async def recover_expired(self, page: Page) -> bool:
+        """过期挑战的完整恢复：关弹窗 → 重武装 → 等新挑战就位（0.16.9）。
+
+        顺序有讲究：
+        1. **不能靠刷新按钮**——SDK 超时时把 #aliyunCaptcha-btn-refresh 整个
+           从 DOM 移除了（源码 nQ(): `e && nY(nq("#aliyunCaptcha-btn-refresh"))`），
+           生产截图也确认过期态只有 X 没有 🔄。所以过期态的恢复入口是
+           「关闭 → 重新触发」，不是「刷新重掷素材」。
+        2. 关弹窗后旧 challenge scope 已 detach，必须让 rearm() 重新搜索
+           （rearm 内部已做 `self._challenge_scope = None`）。
+        3. rearm() 等 knob 可见**且素材 src 换新**才返回 True——knob 可见
+           ≠ 素材就位（SDK 先建骨架后异步填图，拖旧图必 timeout）。
+
+        Returns:
+            True = 新挑战已就绪，可进下一轮 attempt。
+            False = 无法恢复（调用方按不可重试处理，停止空转）。
+        """
+        try:
+            await self.close_popup(page)
+            # 关弹窗后给 SDK 一个渲染帧清理 DOM
+            try:
+                await page.wait_for_timeout(600)
+            except Exception:
+                pass
+            if not hasattr(self, "rearm"):
+                return False
+            ok = await self.rearm(page)
+            if ok:
+                logger.info("[aliyun-captcha-js] expired challenge recovered (re-armed)")
+            else:
+                logger.warning("[aliyun-captcha-js] expired challenge NOT recovered (rearm failed)")
+            return bool(ok)
+        except Exception as e:
+            logger.warning(f"[aliyun-captcha-js] recover_expired failed: {e}")
+            return False
 
     async def locate_elements(self, page: Page) -> ProviderElements:
         targets = self._targets(page)
