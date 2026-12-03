@@ -63,15 +63,17 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from slidex._env import env_bool, env_int
+from slidex._env import env_bool, env_float, env_int
 from slidex.px import PxPressSolver
 
 from . import codes
 from .handlers import GeeTestV3Handler, PxPressHandler, SliderCdpHandler
 from .registry import HandlerFailure, HandlerRegistry, normalize_type
 
-# 需求单 §3.2/§6：服务内部求解预算 ≤150s；留一点序列化/收尾余量
-_HARD_SOLVE_BUDGET_S = 170.0
+# 需求单 §3.2/§6：服务内部求解预算 ≤150s；留一点序列化/收尾余量。
+# 0.16.10：env 可调，且与 handlers 的 CDP 人工等待上界读同一键——两者漂移
+# 会重现 2026-12-02 的预算错配（manual_wait 300s 被 170s cancel 成超时）。
+_HARD_SOLVE_BUDGET_S = env_float("SLIDEX_SOLVE_BUDGET", 170.0, minimum=1.0)
 _TASK_TTL_S = 30 * 60
 _COUNTER_WINDOW_S = 24 * 3600
 

@@ -220,6 +220,31 @@ class TestAliyunJigsawMatcher:
                 f"smooth_conf={debug.get('smooth_conf')})"
             )
 
+    def test_colour_residue_family_b(self):
+        """0.16.10：颜色残留型缺口（B 族）——马氏距离响应仲裁胜出。
+
+        实弹实证（z.ai 2026-12-02，F015）：与 A 族「纹理抹平」不同，藤编
+        水果篮素材把梨抹掉后**高频不塌陷**（hf 仅比中位低 10%），且梨的
+        颜色残留成橄榄/芥末斑块。旧 hf-argmin 落到右下画布留白 x=281
+        （hf=0.42）→ 拖到 281 → F015。真值 51（逐行轮廓对齐 41 行，中位
+        51.0 / 均值 52.8）；马氏颜色峰落在 49，残差 2px < 缺口半宽。
+
+        素材为线上截获原图（fixtures/inpaint/colour_residue_*），非合成
+        ——合成夹具无法复现真实 inpaint 的颜色残留。
+        """
+        bg = cv2.imread(f"{FIXTURE_DIR}/colour_residue_bg.png")
+        piece = cv2.imread(f"{FIXTURE_DIR}/colour_residue_piece.png", cv2.IMREAD_UNCHANGED)
+        assert bg is not None and piece is not None, "colour_residue fixture missing"
+        gap, conf, debug = AliyunJigsawMatcher.find_gap_contour_contrast(bg, piece)
+        assert debug.get("gap_family") == "B", f"应识别为 B 族，实际 {debug.get('gap_family')}"
+        assert debug["colour_ratio"] >= 10.0
+        # 真值 51；判定容差取缺口半宽（B 族峰 ±2px 内衰减极快）
+        assert gap is not None and abs(gap - 51) <= 4, (
+            f"gap={gap} 偏离真值 51 超容差 (ratio={debug['colour_ratio']}, "
+            f"peak={debug['colour_peak']})"
+        )
+        assert conf >= 0.2
+
     def test_smooth_conf_always_in_debug(self):
         """0.16.5：smooth_conf 恒在 debug（共识路径也曾引用未定义变量 →
         find_gap 整体 NameError 返回 None，0.16.5 开发期实证）。"""

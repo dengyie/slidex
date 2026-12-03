@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 from loguru import logger
 
+from slidex._env import env_float
 from slidex.px.models import PxPressResult, PxRequestError
 from slidex.px.solver import PxPressSolver
 
@@ -182,8 +183,12 @@ class SliderCdpHandler:
             return self._factory()
         from slidex.solver import SliderSolver
 
+        # 0.16.10：把 service 层硬预算交给 solver，CDP 人工等待以它为上界。
+        # 与 app._HARD_SOLVE_BUDGET_S 同键同默认值——两者相等才不会有
+        # 「solver 以为还有时间、service 已经 wait_for 超时」的错配。
         return SliderSolver(
-            cookie_id=cookie_id or "slider-cdp", provider="auto", cookies_str=cookies_str
+            cookie_id=cookie_id or "slider-cdp", provider="auto", cookies_str=cookies_str,
+            service_budget_s=env_float("SLIDEX_SOLVE_BUDGET", 170.0, minimum=1.0),
         )
 
     async def solve(self, payload: Mapping[str, Any]) -> Dict[str, Any]:

@@ -153,7 +153,8 @@ class SliderSolver(ProviderSolverMixin):
                  config: Optional[SlidexConfig] = None,
                  notification_callback: Optional[Callable] = None,
                  selectors: Optional[Dict] = None,
-                 provider: Optional[str] = None):
+                 provider: Optional[str] = None,
+                 service_budget_s: Optional[float] = None):
         # Initialize provider mixin first (handles provider logic)
         super().__init__(provider=provider)
 
@@ -188,6 +189,13 @@ class SliderSolver(ProviderSolverMixin):
         self._slider_scope = None
         self._result_event = asyncio.Event()
         self._slide_code = None
+        # 0.16.10：调用方（service）的硬预算。service 用 asyncio.wait_for 包住
+        # 整个 solve，其预算（170s）**小于** CDP manual_wait 默认 300s，导致
+        # 人工等待分支永远跑不完、只会在 170s 被 cancel 成 solve_timeout。
+        # 有该值时 manual_wait 以它为上界，保证在预算内返回真实结论。
+        self.service_budget_s = (
+            float(service_budget_s) if service_budget_s and service_budget_s > 0 else None
+        )
         self._slide_ok: Optional[bool] = None
         # R7：上游拒绝码（console 回执 verifyCode，F001/F015），供上层区分
         # 「风控拒 → 换新会话」与「几何未命中 → 重取图」
@@ -1185,19 +1193,27 @@ class SliderSolver(ProviderSolverMixin):
             # 票据头出现（checkCookie 链走通）或 x5sec 直接落 jar 即收割。
             # 人工拖动后若仍无果才返回失败。须留足 solve 看门狗预算。
             wait_s = max(0.0, self.MANUAL_VOUCHER_WAIT_S)
-            # 人工等待必须让位 solve 硬看门狗：自动阶段已耗掉的时间从预算里扣。
-            # 否则等待中途被看门狗 cancel，用户临门一脚的拖动成果随 cancel 丢弃
+            # 人工等待必须让位外层预算：自动阶段已耗掉的时间从预算里扣。
+            # 否则等待中途被 cancel，用户临门一脚的拖动成果随 cancel 丢弃
             # （看门狗出口不结算票据，直接 False/None）。
+            # 0.16.10：外层预算取 min(本进程看门狗, service 硬预算)。service
+            # 用 asyncio.wait_for(170s) 包住 solve，若只按看门狗 600s 算，
+            # manual_wait 仍会跑满 300s → 必被 170s cancel 成 solve_timeout
+            # （2026-12-02 实弹：submit t=17s、返回 t=187s，全程无结论）。
+            _budget = self.SOLVE_WATCHDOG_TIMEOUT_S
+            _svc_budget = getattr(self, "service_budget_s", None)
+            if _svc_budget:
+                _budget = min(_budget, _svc_budget)
             _t0 = getattr(self, "_solve_t0", None)
             if _t0 is not None:
                 # 余量 25s：收割后的 _export_human_drag_recording、_maybe_record_success
                 # （指纹/出口 IP 补采 ≤8s）与 _finalize_telemetry 都在预算内跑
-                remaining = self.SOLVE_WATCHDOG_TIMEOUT_S - (time.monotonic() - _t0) - 25.0
+                remaining = _budget - (time.monotonic() - _t0) - 25.0
                 if remaining < wait_s:
                     wait_s = max(0.0, remaining)
                     logger.info(
                         f"[{self.pure_user_id}] manual wait capped to {wait_s:.0f}s "
-                        f"by solve watchdog budget"
+                        f"by budget {_budget:.0f}s"
                     )
             logger.info(f"[{self.pure_user_id}] CDP mode: waiting up to {wait_s:.0f}s for manual pass on the visible page")
             self._emit_step("solve", "manual_wait", "started", timeout_s=wait_s)

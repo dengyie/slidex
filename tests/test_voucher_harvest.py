@@ -241,6 +241,48 @@ async def test_cdp_manual_wait_capped_by_watchdog_budget():
 
 
 @pytest.mark.asyncio
+async def test_cdp_manual_wait_capped_by_service_budget():
+    """0.16.10: service 硬预算（170s）远小于看门狗（600s）与 manual_wait（300s）
+    时，人工等待必须以 service 预算为界——否则 wait_for(170s) 会中途 cancel，
+    把 300s 空等变成无结论的 solve_timeout（2026-12-02 实弹：submit t=17s、
+    返回 t=187s，全程无结论）。"""
+    import time as _time
+    solver = _make_solver()
+    solver.MANUAL_VOUCHER_WAIT_S = 300.0
+    solver.SOLVE_WATCHDOG_TIMEOUT_S = 600.0
+    solver.service_budget_s = 170.0
+    # 自动阶段已耗 30s：按 170s 预算剩余 115s、按 600s 看门狗剩余 545s
+    solver._solve_t0 = _time.monotonic() - 30.0
+
+    async def _fake_cookies():
+        return {"unb": "1"}
+
+    solver._get_cookies = _fake_cookies
+
+    class _ClosedPage:
+        def is_closed(self):
+            return True  # 闭环即 break，不真等 115s
+
+    solver.page = _ClosedPage()
+
+    t0 = _time.monotonic()
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert (ok, cookies) == (False, None)
+    assert _time.monotonic() - t0 < 5.0  # 未按 300s 空等
+
+    started = [
+        c for c in solver._emit_step.call_args_list
+        if c.args == ("solve", "manual_wait", "started")
+    ]
+    assert started, "manual_wait started 未触发"
+    timeout_s = started[-1].kwargs.get("timeout_s")
+    # 剩余 = 170-30-25 = 115；若误用 600 看门狗则为 min(545,300)=300
+    assert timeout_s == pytest.approx(115.0, abs=3.0), (
+        f"manual_wait 未按 service 预算截断: timeout_s={timeout_s}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_cdp_manual_wait_uncapped_when_budget_plenty():
     """自动阶段很快（典型 ~90s）时，人工等待仍是足额配置值（此处用 1.2s 验证不被截断逻辑波及）。"""
     import time as _time

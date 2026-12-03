@@ -1,14 +1,71 @@
 # Changelog
 
+## [0.16.10] - 2026-12-03
+
+缺口检测分族 + 预算对齐——修掉 2026-12-02 实弹 F015 的两个真实根因。
+
+### 背景（12-02 实弹取证）
+
+0.16.9 上线后重跑实弹，失败形态变成 **F015（位置错误）** 而非超时。逐项取证：
+
+1. **缺口检测被画布留白骗走**。0.16.5 的 inpaint 处理假设「缺口处局部高频
+   塌陷 → hf argmin」。这在「独立物品被彻底抹除」的素材（clock / necklace /
+   pantry）成立，但 **12-02 的藤编水果篮素材是另一种生成机制**：梨被抹掉后
+   高频**不塌陷**（hf(49..58)≈12 vs 中位 13.4，仅 −10%），而梨的**颜色残留**
+   成橄榄/芥末色斑块。hf argmin 于是落到右下画布留白 **x=281**（hf=0.42，
+   严格低于任何真缺口）→ 拖到 281 → F015。
+   真值经逐行轮廓对齐独立推导：**51**（41 行中位 51.0 / 均值 52.8）。
+
+2. **服务预算 < 人工等待**。`service/app.py` 用 `asyncio.wait_for(170s)` 包住
+   solve，而 CDP `manual_wait` 默认 **300s**，且旧逻辑只用 600s 看门狗做
+   上界 → 人工等待分支**永远跑不完**，必在 170s 被 cancel 成
+   `solve_timeout`（实测 submit t=17s、返回 t=187s，全程无结论）。
+
+### Added
+- **A/B 双族缺口检测**（`slidex/_image_match.py`）
+  - **A 族**（纹理抹平型，6 份真实素材）：沿用 hf argmin。旧的内离散度绝对
+    阈值（`inner_std ≥ 1.0`）**彻底废弃**——空白留白 hf→0 严格低于任何真缺口，
+    任何绝对阈值都会选留白。
+  - **B 族**（颜色残留型，新）：把拼图块不透明像素的 `(B,G,R)` 建模为
+    `N(μ,Σ)`（`Σ+8·I` 正则），背景像素 pearness = `exp(-0.5·d²)`，取掩码内
+    均值随 dx 的曲线，±2 邻域平滑后取峰。实测 peak/median：
+    `live(B) 258 | clock 2.4 | necklace 1.3 | pantry 4.5` → 阈值 **10** 完全分离。
+    B 命中时直接仲裁（`arbitrated="family_b"`），不与外观三峰投票；
+    confidence = `min(1, ratio/20)`。数值失败静默回退 A 族，绝不阻塞求解。
+  - debug 增加 `gap_family` / `colour_ratio` / `colour_peak`，移除失效的
+    `smooth_peak_inner_std`。
+- **回归夹具**：`tests/fixtures/inpaint/colour_residue_{bg,piece}.png`
+  （12-02 线上原始截获）+ `test_colour_residue_family_b`（真值 51，容差 ±4）。
+
+### Changed
+- **`slidex/solver.py`**：`SliderSolver(..., service_budget_s=None)`。CDP
+  `manual_wait` 上界改为 `min(SOLVE_WATCHDOG_TIMEOUT_S, service_budget_s)`，
+  扣掉已耗时与 25s 收尾余量。有 service 预算时它以 115s（170−30−25）为界，
+  在预算内返回真实结论，不再被 cancel 成假超时。
+- **`slidex/service/app.py`**：`_HARD_SOLVE_BUDGET_S` 改为
+  `env_float("SLIDEX_SOLVE_BUDGET", 170.0)`（env 可调）。
+- **`slidex/service/handlers.py`**：`SliderCdpHandler` 用**同一 env 键/默认值**
+  把预算传给 solver，杜绝两侧漂移重现错配。
+
+### 验证
+- 夹具回归：live 49（truth 51，err −2）、clock 212、necklace 92、pantry 129。
+- 全量 `pytest`：**1455 passed / 20 skipped**（0.16.9 基线 1453 + 2 新增）。
+
 ## [0.16.9] - 2026-12-02
 
 过期挑战识别与就地恢复——终结「挑战已过期却还在徒劳拖拽 + 300s 白烧预算」。
 
 ### 背景（11-30 z.ai 17 连败根因）
 
-z.ai 生产配置 `initAliyunCaptcha({... timeout: 1e4 ...})` —— 挑战寿命 **10s**；
-而调用方 `~/.zfind/slider_remote.py` 给人工 **30s** 窗口
-（`ZAI_SLIDER_MANUAL_WAIT`）。**人工窗口 > 挑战寿命 ⇒ 接手时挑战必然已过期。**
+z.ai 生产配置 `initAliyunCaptcha({... timeout: 1e4 ...})`。
+
+**0.16.10 订正（原文错误）**：本文原写「`timeout` = 挑战寿命 10s，人工窗口
+30s > 寿命 ⇒ 必然过期」——**该推论已被 SDK 源码证伪**。`nQ(t)` 的真实判据是
+`Date.now() - t.initialRequestTime > 12e5`，即 **20 分钟**；`timeout` 只是
+XHR 超时，不控制挑战寿命。17 连败的真实主因是 **F015 几何错误（缺口检测
+落到空白留白）+ 服务/求解器预算错配**（详见 0.16.10）。
+
+过期态本身仍真实存在（实弹抓到真实过期弹窗），故本版的识别/恢复逻辑保留。
 
 SDK 源码（`g.alicdn.com/captcha-frontend/dynamicJS/3.29.0/pe.089.*.js`）实证：
 - 超时文案 key = `OVERTIME_TIP`「验证超时，请关闭后重试」（popup 模式）/

@@ -276,6 +276,55 @@ class AliyunJigsawMatcher:
             hf = np.abs(bg_gray - blur)
             smoothness_raw, _ = _shifted_mean(gy, gx, hf)
 
+            # 0.16.10：颜色残留型缺口（B 族）——与 0.16.5 的「纹理抹平型」
+            # （A 族）**物理机制不同**，需要分开检测。
+            #
+            # A 族（clock / necklace / pantry：独立物品 inpaint）：缺口处
+            # 高频塌陷 → hf argmin 正确。
+            # B 族（2026-12-02 实弹：藤编水果篮，梨被抹掉）：缺口处高频不但
+            # 不塌陷（hf(49..58)≈12 vs 中位 13.4，仅 -10%），还把**梨本身的
+            # 颜色残留下来**（橄榄绿/芥末黄斑块）。此时 hf argmin 落到右下
+            # 画布留白 x=281（hf=0.4）→ 拖到 281 → F015。
+            #
+            # B 族判据：拼图块自身颜色在背景上的**马氏距离响应**。把 piece
+            # 不透明像素的 (B,G,R) 建模为 N(μ,Σ)，背景像素 pearness =
+            # exp(-0.5·d²)，取掩码内均值随 dx 的曲线。残留斑块与梨同色 → 峰
+            # 极尖；A 族缺口是背景色（非物品色）→ 峰钝。实测峰值/中位：
+            #   live(B) 68.8 | clock 2.4 | necklace 1.3 | pantry 4.3
+            #   e2e 1.5 | chal 4.1 | cap0161 1.7   → 阈值 10 可完全分开。
+            # B 峰随 dx 变化剧烈（±2px 内 68.8→<5），故取 ±2 邻域均值平滑后
+            # 找峰，落在残留斑块中心 x≈49（真值 51，残差 2px < 缺口半宽）。
+            # A 族回退口径（保留 0.16.5 语义）：hf 谷 argmin。仅在 B 族不命中
+            # 时参与仲裁。旧 0.16.9 的 inner_std 绝对阈值已废弃——空白留白
+            # hf→0 严格低于任何真缺口，绝对阈值永远会选中留白。
+            _smooth_peak = int(smoothness_raw.argmin())
+            _smooth_valid = True
+            _family = "A"
+            # B 族：马氏距离颜色响应。peak/median ≥10 才认定颜色残留型缺口；
+            # 阈下（A 族素材实测 ≤4.3）静默回退 hf 谷通路。
+            _colour_raw = None
+            _colour_ratio = 0.0
+            _colour_peak = None
+            _op = piece_bgra[:, :, :3][mask.astype(bool)]
+            if len(_op) >= 30:
+                try:
+                    _mu = _op.astype(np.float64).mean(axis=0)
+                    _cov = np.cov(_op.astype(np.float64).T) + np.eye(3) * 8.0
+                    _diff = bg_bgr.astype(np.float64).reshape(-1, 3) - _mu
+                    _m2 = np.einsum("ij,jk,ik->i", _diff, np.linalg.inv(_cov), _diff)
+                    _colour_raw = _shifted_mean(gy, gx, np.exp(-0.5 * _m2).reshape(h, w))[0]
+                    _bs = np.convolve(_colour_raw, np.ones(5) / 5.0, mode="same")
+                    _bmed = float(np.median(_colour_raw))
+                    if _bmed > 1e-9:
+                        _colour_ratio = float(_bs.max()) / _bmed
+                        _colour_peak = int(_bs.argmax())
+                        if _colour_ratio >= 10.0:
+                            _family = "B"
+                            # B 命中时 hf 谷（可能落在留白）不可作为仲裁依据
+                            _smooth_valid = False
+                except Exception:
+                    _family = "A"  # 数值失败静默回退（绝不阻塞求解）
+
             # 信号 3：内容一致（掩码 SQDIFF，取逆 → 相似度）。保持全分辨率：
             # 实测半分辨率（INTER_AREA）会混合形状边界，模板与压痕失配，
             # 内容信号反投错误峰（imprint_220 偏 43px）——检测正确性优先，
@@ -321,7 +370,7 @@ class AliyunJigsawMatcher:
             edge_peak = int(edge.argmax())
             contrast_peak = int(np.clip(contrast, 0, None).argmax())
             content_peak = int(content.argmax())
-            smooth_peak = int(smoothness_raw.argmin())
+            smooth_peak = _smooth_peak
             # 平滑信号置信度量：真 inpaint 缺口的 hf 是全场显著低点（中位/最低
             # 比值大），平纹理上随机低点则 min≈median（比值≈1）。无条件计算——
             # debug 字典恒引用，仲裁分支与诊断都需要它。
@@ -331,7 +380,15 @@ class AliyunJigsawMatcher:
             peaks = [edge_peak, contrast_peak, content_peak]
             spread = max(peaks) - min(peaks)
             arbitrated = False
-            if spread > AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL:
+            # B 族优先：颜色残留峰本身就是缺口的直接证据（A 族素材比值
+            # ≤4.3，跨族完全没有重叠），无需再与外观三峰投票。
+            if _family == "B" and _colour_peak is not None:
+                best = _colour_peak
+                arbitrated = "family_b"
+                # 比值 → 置信度：实测 live 68.8（→1.0），阈值 10（→0.5），
+                # 恒过下方 0.2 门，与 smooth 通路的置信语义同级。
+                confidence = min(1.0, _colour_ratio / 20.0)
+            elif spread > AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL:
                 arbitrated = True
                 near_smooth = any(
                     abs(p - smooth_peak) <= AliyunJigsawMatcher.PEAK_DISAGREEMENT_TOL
@@ -340,7 +397,8 @@ class AliyunJigsawMatcher:
                 # 平滑信号置信门：真 inpaint 缺口是局部高频塌陷——中位/最低
                 # 比值 clock 7.7 / pantry 4.3 / necklace 1.75；合成平纹理图
                 # （经典压痕夹具）无任何 inpaint，比值恒 1.03（噪声波动）。
-                if not near_smooth and smooth_conf >= AliyunJigsawMatcher.SMOOTH_CONF_MIN:
+                if (not near_smooth and smooth_conf >= AliyunJigsawMatcher.SMOOTH_CONF_MIN
+                        and _smooth_valid):
                     best = smooth_peak
                     arbitrated = "smooth"
                     # confidence 语义随仲裁切换（0.16.6 review P2-1/P2-3）：
@@ -364,6 +422,10 @@ class AliyunJigsawMatcher:
                 "content_top5": [(int(i), round(float(content[i]), 3)) for i in np.argsort(content)[::-1][:5]],
                 "smooth_top5": [(int(i), round(float(smoothness_raw[i]), 1)) for i in np.argsort(smoothness_raw)[:5]],
                 "smooth_conf": round(smooth_conf, 2),
+                "smooth_peak_valid": bool(_smooth_valid),
+                "gap_family": _family,
+                "colour_ratio": round(_colour_ratio, 2),
+                "colour_peak": _colour_peak,
                 "combined_best": round(hi, 3),
                 "peak_spread": spread,
                 "arbitrated": arbitrated,
