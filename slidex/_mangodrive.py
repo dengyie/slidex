@@ -71,7 +71,7 @@ class MangoDriveClient:
     def _http_json(url: str, *, method: str = "POST",
                    headers: Optional[Dict[str, str]] = None,
                    payload: Optional[bytes] = None,
-                   timeout: int = 30) -> Dict[str, object]:
+                   timeout: float = 30) -> Dict[str, object]:
         import urllib.request
         req = urllib.request.Request(url, data=payload, method=method,
                                      headers=headers or {})
@@ -81,7 +81,7 @@ class MangoDriveClient:
 
     @staticmethod
     def _http_put(url: str, *, headers: Dict[str, str], payload: bytes,
-                  timeout: int = 30) -> int:
+                  timeout: float = 30) -> int:
         import urllib.request
         req = urllib.request.Request(url, data=payload, method="PUT", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -99,7 +99,7 @@ class MangoDriveClient:
                 logger.debug(f"mangodrive: read pass file failed: {exc}")
         return self._password or os.environ.get("SLIDEX_TRAINING_UPLOAD_PASS", "")
 
-    def _fetch_token(self) -> Optional[str]:
+    def _fetch_token(self, *, timeout_s: float = 30.0) -> Optional[str]:
         now = time.time()
         if self._token and now < self._token_expire:
             return self._token
@@ -113,11 +113,18 @@ class MangoDriveClient:
                 headers={"Content-Type": "application/json"},
                 payload=json.dumps({"username": self.user,
                                      "password": password}).encode("utf-8"),
+                timeout=max(1.0, float(timeout_s)),
             )
         except Exception as exc:
             logger.debug(f"mangodrive: login error: {exc}")
             return None
-        token = (data.get("data") or {}).get("token")
+        if not isinstance(data, dict):
+            logger.debug("mangodrive: login returned invalid JSON shape")
+            return None
+        token_data = data.get("data")
+        if not isinstance(token_data, dict):
+            return None
+        token = token_data.get("token")
         if not token:
             logger.debug(f"mangodrive: login failed: {data.get('message')}")
             return None
@@ -127,12 +134,12 @@ class MangoDriveClient:
 
     # ── 上传 ──────────────────────────────────────────────────
 
-    def put_bytes(self, remote_path: str, data: bytes) -> bool:
+    def put_bytes(self, remote_path: str, data: bytes, *, timeout_s: float = 30.0) -> bool:
         """上传字节到 ``remote_path``（用户相对路径，如 /training/x/meta.json）。
 
         返回 True=已确认上传（可安全删本地），False=失败（本地必须保留）。
         """
-        token = self._fetch_token()
+        token = self._fetch_token(timeout_s=timeout_s)
         if not token:
             return False
         try:
@@ -144,6 +151,7 @@ class MangoDriveClient:
                     "Content-Type": "application/octet-stream",
                 },
                 payload=data,
+                timeout=max(1.0, float(timeout_s)),
             )
         except Exception as exc:
             logger.debug(f"mangodrive: put {remote_path} failed: {exc}")
@@ -162,9 +170,9 @@ class MangoDriveClient:
             return False
         return self.put_bytes(remote_path, data)
 
-    def list_dir(self, remote_path: str) -> Optional[list]:
-        """列远端目录，返回条目 dict 列表；失败返回 None（不抛）。"""
-        token = self._fetch_token()
+    def list_dir(self, remote_path: str, *, timeout_s: float = 30.0) -> Optional[list]:
+        """列远端目录，规范化 OpenList 两种常见响应形态。"""
+        token = self._fetch_token(timeout_s=timeout_s)
         if not token:
             return None
         try:
@@ -174,12 +182,100 @@ class MangoDriveClient:
                 headers={"Authorization": token, "Content-Type": "application/json"},
                 payload=json.dumps({"path": remote_path, "password": "",
                                     "page": 1, "per_page": 1000}).encode("utf-8"),
+                timeout=max(1.0, float(timeout_s)),
             )
         except Exception as exc:
             logger.debug(f"mangodrive: list {remote_path} failed: {exc}")
             return None
-        content = (data.get("data") or {}).get("content")
+        if not isinstance(data, dict):
+            return None
+        body = data.get("data")
+        if isinstance(body, list):
+            return body
+        content = body.get("content") if isinstance(body, dict) else None
         return content if isinstance(content, list) else None
+
+    def ensure_dir(self, remote_path: str, *, timeout_s: float = 30.0) -> bool:
+        """Create a user-relative directory recursively; existing dirs are OK."""
+        token = self._fetch_token(timeout_s=timeout_s)
+        if not token:
+            return False
+        parts = [part for part in remote_path.strip("/").split("/") if part]
+        current = ""
+        for part in parts:
+            current += "/" + part
+            try:
+                data = self._http_json(
+                    f"{self.base_url}/api/fs/mkdir",
+                    headers={"Authorization": token, "Content-Type": "application/json"},
+                    payload=json.dumps({"path": current}).encode("utf-8"),
+                    timeout=max(1.0, float(timeout_s)),
+                )
+            except Exception as exc:
+                logger.debug(f"mangodrive: mkdir {current} failed: {exc}")
+                # Existing-directory responses differ between OpenList versions;
+                # confirm it exists before treating the operation as successful.
+                parent, _, name = current.rpartition("/")
+                entries = self.list_dir(parent or "/")
+                if not entries or not any(
+                    isinstance(item, dict) and item.get("name") == name
+                    and item.get("is_dir") for item in entries
+                ):
+                    return False
+                continue
+            if not isinstance(data, dict):
+                return False
+            code = data.get("code")
+            if code not in (200, 0):
+                parent, _, name = current.rpartition("/")
+                entries = self.list_dir(parent or "/")
+                if not entries or not any(
+                    isinstance(item, dict) and item.get("name") == name
+                    and item.get("is_dir") for item in entries
+                ):
+                    return False
+        return True
+
+    def get_bytes(self, remote_path: str, *, timeout_s: float = 120.0) -> Optional[bytes]:
+        """Read remote file bytes through OpenList fs/get raw_url."""
+        token = self._fetch_token(timeout_s=timeout_s)
+        if not token:
+            return None
+        try:
+            data = self._http_json(
+                f"{self.base_url}/api/fs/get",
+                headers={"Authorization": token, "Content-Type": "application/json"},
+                payload=json.dumps({"path": remote_path, "password": ""}).encode("utf-8"),
+                timeout=max(1.0, float(timeout_s)),
+            )
+            raw_url = (data.get("data") or {}).get("raw_url")
+            if not raw_url:
+                return None
+            import urllib.request
+            req = urllib.request.Request(str(raw_url), method="GET")
+            with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_s))) as resp:
+                return resp.read()
+        except Exception as exc:
+            logger.debug(f"mangodrive: get {remote_path} failed: {exc}")
+            return None
+
+    def remove(self, remote_path: str, *, timeout_s: float = 30.0) -> bool:
+        """Remove one user-relative file or directory."""
+        token = self._fetch_token(timeout_s=timeout_s)
+        if not token:
+            return False
+        try:
+            parent, _, name = remote_path.rstrip("/").rpartition("/")
+            data = self._http_json(
+                f"{self.base_url}/api/fs/remove",
+                headers={"Authorization": token, "Content-Type": "application/json"},
+                payload=json.dumps({"names": [name], "dir": parent or "/"}).encode("utf-8"),
+                timeout=max(1.0, float(timeout_s)),
+            )
+        except Exception as exc:
+            logger.debug(f"mangodrive: remove {remote_path} failed: {exc}")
+            return False
+        return isinstance(data, dict) and data.get("code") in (200, 0)
 
 
 def make_client() -> MangoDriveClient:

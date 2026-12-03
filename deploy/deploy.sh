@@ -3,7 +3,7 @@
 # 用法：./deploy/deploy.sh [version]     # 无参 = 用当前工作区（含未提交改动）
 set -euo pipefail
 
-REMOTE="${SLIDEX_DEPLOY_REMOTE:-gz-cvm}"          # ssh 主机别名
+REMOTE="${SLIDEX_DEPLOY_REMOTE:-mesh-huawei}"      # ssh 主机别名
 REMOTE_DIR="${SLIDEX_DEPLOY_DIR:-/opt/slidex-captcha}"
 VENV="${SLIDEX_DEPLOY_VENV:-$REMOTE_DIR/.venv}"
 CHECK_DIR="${SLIDEX_DEPLOY_CHECK:-$REMOTE_DIR/check}"
@@ -108,4 +108,12 @@ ssh "$REMOTE" "$SUDO tee $CHECK_DIR/cycle_check.py >/dev/null" < deploy/cycle_ch
 # deep_check 失败会被吞掉——必须 set -o pipefail 让验收失败令部署失败。
 ssh "$REMOTE" "set -o pipefail; SLIDEX_BASE=http://$MESH_IP:8077 $SUDO $VENV/bin/python $CHECK_DIR/deep_check.py 2>&1 | tail -2"
 
-echo "✔ deployed $VERSION"
+# 数据库同步 timer 独立于 retention，避免清理任务与快照任务相互影响。
+# 先传单元文件，再安装启用；任一步失败都让部署显式失败。
+echo "==> install database sync timer"
+scp -q deploy/slidex-database-sync.service deploy/slidex-database-sync.timer "$REMOTE:/tmp/"
+ssh "$REMOTE" "$SUDO install -m 644 /tmp/slidex-database-sync.service /etc/systemd/system/slidex-database-sync.service && $SUDO install -m 644 /tmp/slidex-database-sync.timer /etc/systemd/system/slidex-database-sync.timer && rm -f /tmp/slidex-database-sync.service /tmp/slidex-database-sync.timer && $SUDO systemctl daemon-reload && $SUDO systemctl enable slidex-database-sync.timer && $SUDO systemctl restart slidex-database-sync.timer"
+
+# 不在发布门禁中强制上传数据库：若线上尚无库或 MangoDrive 暂时不可达，
+# 仍先保证应用版本可回滚；timer 会在下一次调度重试并由 journal 报错。
+echo "✔ deployed $VERSION (database sync timer installed)"

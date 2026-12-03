@@ -246,6 +246,11 @@ class TestSingleton:
 
 
 class TestReviewHardening:
+    def test_custom_tilde_db_path_expands(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(im.os.path, "expanduser", lambda value: value.replace("~", str(tmp_path), 1))
+        store = ImageMemoryStore(db_path="~/nested/mem.db")
+        assert store.db_path == str(tmp_path / "nested/mem.db")
+
     """0.15.1 review 修复回归：provider 过滤 / NaN 设防 / 迁移 / 淘汰 / 父目录。"""
 
     def test_provider_filter(self, store):

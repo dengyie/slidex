@@ -1,0 +1,10 @@
+[Unit]
+Description=run slidex SQLite database snapshot sync hourly (03:15)
+
+[Timer]
+OnCalendar=*-*-* *:15:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

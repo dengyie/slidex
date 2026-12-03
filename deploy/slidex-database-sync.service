@@ -1,0 +1,14 @@
+[Unit]
+Description=slidex SQLite database snapshot sync to MangoDrive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/slidex-captcha
+EnvironmentFile=/etc/slidex-captcha.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/slidex-captcha/.venv/bin/python -m slidex.scripts.sync_databases --json
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=900

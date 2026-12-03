@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.16.13] - 2026-12-03
+
+数据库同步深度 review 修订：轮换保护、全轮 deadline、异常响应 fail-closed 与路径一致性。
+
+### Changed
+- 同主机同步使用 flock 串行化；旧快照只有在 manifest、数据库大小/SHA、时间顺序和
+  文件集合均确认安全后才删除。损坏、读取不确定、删除未生效的远端副本一律保留。
+- SQLite 快照、MangoDrive mkdir/list/get/put/remove 和 token 登录共享整轮 deadline；
+  OpenList 列表响应兼容对象/裸列表，非对象 JSON 不会误报成功。
+- `training.db` 与 `image_memory.db` 路径统一展开 `~`；尚未创建的单库可跳过，
+  两库都不存在时明确失败。
+- 部署默认目标改为 `mesh-huawei`，更新 timer 使用 restart；新增独立同步运维手册。
+
+### Verification
+- 同步专项：60 passed / 1 skipped。
+- 全量 `pytest`：1478 passed / 20 skipped；33 条既有异步 mock/fixture 警告。
+
+
+新增 SQLite 数据库一致性快照同步，确保线上记忆与训练索引可恢复。
+
+### Added
+- `slidex.scripts.sync_databases` 独立同步 CLI：通过 SQLite `Connection.backup()` 在线快照 `training.db` 与 `image_memory.db`，兼容 WAL 活跃写入；快照执行 `integrity_check` 并记录行数、schema 版本、字节数和 SHA-256。
+- MangoDrive 上传后回读每个数据库与 manifest 并逐字节验证 SHA-256。旧快照须通过 manifest、大小与 SHA 校验，且时间早于新快照后才退休；不完整 dbsync 目录留足 24 小时宽限，未知目录不碰。
+- 新增独立 `slidex-database-sync.timer`（每小时 :15），部署时安装启用，不与 retention 清理任务耦合；同主机用 flock 串行化，全轮操作共用 deadline。
+
+### Verification
+- 同步专项覆盖 WAL 在线备份、远端校验/轮换、并发锁、乱序快照、半成品宽限、可选数据库与路径展开；全量 `pytest`：1471 passed / 20 skipped（包含审查后的数据库同步与路径回归）。
+
 ## [0.16.11] - 2026-12-03
 
 F014 与 F015 同族处理：控制会话失效也重武装换新挑战。

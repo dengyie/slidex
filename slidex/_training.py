@@ -48,8 +48,8 @@ _UPLOAD_BACKOFF_S = 5.0
 
 
 def training_dir() -> Path:
-    raw = os.environ.get(_DIR_ENV) or os.path.expanduser("~/.slidex/training")
-    return Path(raw)
+    raw = os.environ.get(_DIR_ENV) or "~/.slidex/training"
+    return Path(os.path.expanduser(raw))
 
 
 class TrainingCollector:

@@ -33,6 +33,12 @@ async def _drain(collector):
     await asyncio.sleep(0.05)
 
 
+def test_training_dir_expands_home_for_custom_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLIDEX_TRAINING_DIR", "~/slidex-training-test")
+    monkeypatch.setattr(training_mod.os.path, "expanduser", lambda value: value.replace("~", str(tmp_path), 1))
+    assert training_mod.training_dir() == tmp_path / "slidex-training-test"
+
+
 @pytest.mark.asyncio
 async def test_disabled_collector_returns_id_without_disk(tmp_path, monkeypatch):
     monkeypatch.setenv("SLIDEX_TRAINING_COLLECTOR", "0")

@@ -146,7 +146,7 @@ class ImageMemoryStore:
 
     def __init__(self, db_path: Optional[str] = None,
                  hamming_threshold: int = 6) -> None:
-        self.db_path = db_path or os.path.expanduser("~/.slidex/image_memory.db")
+        self.db_path = os.path.expanduser(db_path or "~/.slidex/image_memory.db")
         self.hamming_threshold = max(0, int(hamming_threshold))
 
     # ── 连接 ──────────────────────────────────────────────

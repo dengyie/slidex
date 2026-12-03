@@ -125,6 +125,128 @@ def test_put_file_missing_local(calls, tmp_path):
     assert c.put_file("/a", tmp_path / "nope.bin") is False
 
 
+def test_database_sync_remote_operations(monkeypatch):
+    calls = []
+
+    class RawResponse:
+        status = 200
+
+        def read(self):
+            return b"remote-bytes"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake(req, timeout=None):
+        calls.append({
+            "url": req.full_url,
+            "method": req.get_method(),
+            "headers": dict(req.headers),
+            "data": req.data,
+        })
+        if req.full_url.endswith("/api/auth/login"):
+            return FakeResponse(json.dumps({"data": {"token": "TOK"}}).encode())
+        if req.full_url.endswith("/api/fs/get"):
+            return FakeResponse(json.dumps({"data": {"raw_url": "http://host/raw"}}).encode())
+        if req.full_url == "http://host/raw":
+            return RawResponse()
+        return FakeResponse(json.dumps({"code": 200}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    c = MangoDriveClient("http://host:5244", password="x")
+    assert c.ensure_dir("/backups/slidex/20261203")
+    assert c.get_bytes("/backups/slidex/20261203/training.db") == b"remote-bytes"
+    assert c.remove("/backups/slidex/20261203")
+    mkdir = [x for x in calls if x["url"].endswith("/api/fs/mkdir")]
+    assert [json.loads(x["data"])["path"] for x in mkdir] == [
+        "/backups", "/backups/slidex", "/backups/slidex/20261203"
+    ]
+    remove = [x for x in calls if x["url"].endswith("/api/fs/remove")][-1]
+    assert json.loads(remove["data"]) == {
+        "names": ["20261203"], "dir": "/backups/slidex"
+    }
+
+
+def test_list_dir_rejects_malformed_json(monkeypatch):
+    class R:
+        status = 200
+
+        def read(self):
+            return b"[]"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: R())
+    c = MangoDriveClient("http://host:5244", password="x")
+    assert c.list_dir("/backups") is None
+
+
+def test_list_dir_accepts_direct_list_response(monkeypatch):
+    class R:
+        status = 200
+
+        def read(self):
+            return json.dumps({"code": 200, "data": [{"name": "dbsync-x", "is_dir": True}]}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake(req, timeout=None):
+        if req.full_url.endswith("/api/auth/login"):
+            return FakeResponse(json.dumps({"data": {"token": "TOK"}}).encode())
+        return R()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    c = MangoDriveClient("http://host:5244", password="x")
+    assert c.list_dir("/backups")[0]["name"] == "dbsync-x"
+
+
+def test_remove_rejects_malformed_json(monkeypatch):
+    class R:
+        status = 200
+
+        def read(self):
+            return b"[]"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: R())
+    c = MangoDriveClient("http://host:5244", password="x")
+    assert c.remove("/backups/dbsync-x") is False
+
+
+def test_remove_requires_explicit_success_code(monkeypatch):
+    class R:
+        status = 200
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: R())
+    c = MangoDriveClient("http://host:5244", password="x")
+    assert c.remove("/backups/dbsync-x") is False
+
+
 def test_list_dir(monkeypatch):
     class R:
         status = 200
