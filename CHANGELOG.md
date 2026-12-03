@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.16.11] - 2026-12-03
+
+F014 与 F015 同族处理：控制会话失效也重武装换新挑战。
+
+### 背景（0.16.10 实弹复测）
+
+0.16.10 上线后实弹复测（z.ai 遗留 tab，挑战已超 SDK 20min 寿命）：
+- ✅ 缺口检测修复生效：`distance_detected=49, confidence=1.0`（旧逻辑拖到 281）。
+- ✅ 预算修复生效：`manual_wait started timeout_s=126.5`（170−18.5−25），
+  不再是 300s 必被 cancel 成 solve_timeout。
+- ❌ 但拖拽回 **`F014`（控制会话失效）**，而当时只有 `F015` 会 rearm+重试；
+  F014 落进 legacy `_wait_slider` 分支（选择器 `#nc_1_n1z/.btn_slide`
+  永远匹配不到 aliyun knob）→ `_wait_slider` 恒 False → 只 1 次尝试就 break
+  → 白等 manual_wait。
+
+### Changed
+- **`slidex/_provider_mixin.py`**：`F015` → **`{F015, F014}`** 同族处理。
+  两者语义都是「当前 certifyId 已不可用」，唯一出路是重武装拿全新挑战；
+  `F001` 风控类仍不重武装（重拖只追加样本）。新增 telemetry 事件
+  `provider_rearm`（`upstream_code` + `attempt`），使重武装在 events.jsonl 可观测。
+
+### 验证
+- 新增 `test_f014_triggers_rearm_and_retries`（F014 → rearm ×2 → attempt 3）。
+- 实弹：遗留 tab F014 → rearm → 新挑战 → 检测 49 → 拖拽。
+
 ## [0.16.10] - 2026-12-03
 
 缺口检测分族 + 预算对齐——修掉 2026-12-02 实弹 F015 的两个真实根因。

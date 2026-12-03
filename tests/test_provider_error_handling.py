@@ -396,6 +396,25 @@ class TestRearmAfterF015:
         assert provider.get_result_calls == 3
 
     @pytest.mark.asyncio
+    async def test_f014_triggers_rearm_and_retries(self):
+        """0.16.11：F014（控制会话失效）与 F015 同族——certifyId 已不可用，
+        唯一出路是重武装换全新挑战。0.16.10 实弹实证：遗留 tab 挑战超 20min
+        寿命，拖拽回 F014 后旧逻辑落 legacy _wait_slider → 只 1 次尝试就停。"""
+        solver, _ = self._solver(F015RetryProvider(upstream_code="F014"))
+        page = AsyncMock()
+        page.context.cookies = AsyncMock(return_value=[])
+        await solver._detect_and_init_provider(page)
+        provider = solver._provider
+        solver._wait_slider = AsyncMock(return_value=False)
+        success, cookies = await solver._solve_with_provider(page)
+        assert success is False
+        assert provider.rearm.await_count == 2, (
+            f"F014 后必须重武装（attempt 2/3 各一次），got {provider.rearm.await_count}"
+        )
+        assert solver._wait_slider.await_count == 0
+        assert provider.get_result_calls == 3
+
+    @pytest.mark.asyncio
     async def test_non_f015_failure_does_not_rearm(self):
         """F001 风控类/无码失败：重拖只会追加风控样本，不得 rearm。"""
         solver, _ = self._solver(F015RetryProvider(upstream_code="F001"))

@@ -335,10 +335,20 @@ class ProviderSolverMixin:
                     # verifyRefresh 3s——弹窗已关，无 refresh 可等。F001 风控类
                     # 不重武装（重拖只会追加风控样本）。
                     up_code = getattr(result, "upstream_code", None) or ""
-                    if up_code == "F015" and hasattr(self._provider, "rearm"):
+                    if up_code in ("F015", "F014") and hasattr(self._provider, "rearm"):
+                        # 0.16.11：F014（控制会话失效）与 F015（位置错）同族——都是
+                        # 「当前 certifyId 已不可用」，唯一出路是重武装拿全新挑战。
+                        # 0.16.10 实弹实证：遗留 tab 的挑战早已超 SDK 20min 寿命，
+                        # 拖拽回 F014 后旧逻辑落 legacy _wait_slider（选择器永远匹配
+                        # 不到 aliyun knob）→ 只 1 次尝试就 break → 白等 manual_wait。
+                        # F001 风控类仍不重武装（重拖只是追加样本）。
                         logger.info(
-                            f"[{self.pure_user_id}] slider gone after F015 "
+                            f"[{self.pure_user_id}] slider gone after {up_code} "
                             "-> re-arming fresh challenge"
+                        )
+                        self._emit_telemetry_event(
+                            "provider_rearm", provider_name=self._provider.name,
+                            upstream_code=up_code, attempt=attempt,
                         )
                         if await self._provider.rearm(page):
                             continue  # 新挑战就绪，进下一轮 attempt
