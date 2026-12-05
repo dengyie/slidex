@@ -590,3 +590,20 @@ async def test_challenge_state_js_renders_markers_and_selectors():
     assert "请完成安全验证" in js
     assert "验证超时" in js
     assert "验证通过" in js
+
+
+@pytest.mark.asyncio
+async def test_challenge_state_js_reads_each_text_slot_separately():
+    """四个文案槽位必须**分别**读——逗号选择器只返回文档序第一个命中元素。
+
+    0.16.14：合成一条 querySelector 会漏掉真正承载成功/挑战文案的那一个
+    （provider 自己就是四路分开读的：sliding_text / sliding_text_box /
+    error_tip / captcha_text）。
+    """
+    from slidex.solver import _CHALLENGE_STATE_JS
+
+    for sel in ("#aliyunCaptcha-captcha-text", "#aliyunCaptcha-errorTip",
+                "#aliyunCaptcha-sliding-text-box", "#aliyunCaptcha-sliding-text"):
+        assert sel in _CHALLENGE_STATE_JS, f"缺少文案槽位 {sel}"
+    # 不得用逗号合成一条选择器取文案
+    assert "'#aliyunCaptcha-captcha-text, #aliyunCaptcha-errorTip'" not in _CHALLENGE_STATE_JS

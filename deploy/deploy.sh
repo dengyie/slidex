@@ -54,12 +54,22 @@ ssh "$REMOTE" "set -e
   $VENV/bin/python -c 'import importlib.metadata as m; print(\"    version:\", m.version(\"slidex\"))'"
 
 echo "==> [4/6] sha verify (local vs remote solver.py)"
-LOCAL_SHA=$(shasum -a 256 slidex/px/solver.py | cut -d' ' -f1)
-REMOTE_SHA=$(ssh "$REMOTE" "sha256sum $VENV/lib/python3.*/site-packages/slidex/px/solver.py | cut -d' ' -f1")
+# 0.16.14：此前这里校验的是 slidex/px/solver.py（PerimeterX press-token
+# 产品），不是真正被服务加载的 slidex/solver.py —— 主体求解器漂移永远
+# 校验不到（与 zcode-hub 的 captcha_node/ 发版盲区同一类问题）。改为
+# 同时校验两者，主体 solver.py 为必需项。
+LOCAL_SHA=$(shasum -a 256 slidex/solver.py | cut -d' ' -f1)
+REMOTE_SHA=$(ssh "$REMOTE" "sha256sum $VENV/lib/python3.*/site-packages/slidex/solver.py | cut -d' ' -f1")
 if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
-  echo "    SHA MISMATCH: $LOCAL_SHA vs $REMOTE_SHA" >&2; exit 1
+  echo "    SHA MISMATCH (slidex/solver.py): $LOCAL_SHA vs $REMOTE_SHA" >&2; exit 1
 fi
 echo "    sha ok: ${LOCAL_SHA:0:16}…"
+LOCAL_PX_SHA=$(shasum -a 256 slidex/px/solver.py | cut -d' ' -f1)
+REMOTE_PX_SHA=$(ssh "$REMOTE" "sha256sum $VENV/lib/python3.*/site-packages/slidex/px/solver.py | cut -d' ' -f1")
+if [ "$LOCAL_PX_SHA" != "$REMOTE_PX_SHA" ]; then
+  echo "    SHA MISMATCH (slidex/px/solver.py): $LOCAL_PX_SHA vs $REMOTE_PX_SHA" >&2; exit 1
+fi
+echo "    sha ok (px): ${LOCAL_PX_SHA:0:16}…"
 
 # wheel 重装（--no-deps）不会带回浏览器缓存；换机/清缓存后 /health 照绿但
 # 求解全挂（2026-11-14 线上验收实锤：deep_check 9/23，14 项 browser_launch_failed）。

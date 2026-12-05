@@ -646,7 +646,13 @@ async def test_jigsaw_manual_wait_short_circuits_on_visible_float():
     assert "e.getBoundingClientRect()" in js
     assert "r.width > 0 && r.height > 0" in js
     assert "scanned: false" in js  # 挑战 UI 在即 → 跳过全 DOM 文案扫描
-    assert js.index("scanned: false") < js.index("querySelectorAll")
+    # 短路必须**先于**全 DOM 扫描发生。注意只能按代码位置比：注释里也会
+    # 出现 "querySelectorAll" 字样（0.16.14 的注释就在解释为何不用逗号选择
+    # 器），按裸字符串索引会误判。改成定位真正调用点（带 `document.` 前缀
+    # 且后面跟 `('div` 的形式）。
+    _scan_at = js.index("document.querySelectorAll('div")
+    _short_at = js.index("scanned: false")
+    assert _short_at < _scan_at, "挑战 UI 可见时的短路必须早于全 DOM 文案扫描"
     # 0.13.4 收割分支红线：jigsaw 形态 manual_pass_wait 出口保留
     assert "jigsaw modal dismissed during manual wait" in src
     assert src.count('_success_outcome = "manual_pass_wait"') >= 2

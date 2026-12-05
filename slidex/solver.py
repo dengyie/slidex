@@ -173,14 +173,22 @@ _CHALLENGE_STATE_JS = """() => {
     const legacy_knob_visible = vis(legacy);
     // 成功文案（provider 同款口径 _SUCCESS_PAT）：验证通过/验证成功。
     // 通过后 SDK 可能**保留**浮窗只改文案——所以「浮窗还在」不等于没过。
+    // 四个文案槽位**分别**读（对齐 provider 的 sliding_text /
+    // sliding_text_box / error_tip / captcha_text 四路），不能合成一条
+    // querySelectorAll —— 逗号选择器只返回文档序第一个命中元素，会漏掉
+    // 真正承载成功/挑战文案的那一个。
     const succ_markers = %SUCCESS%;
-    const hook = q('#aliyunCaptcha-captcha-text, #aliyunCaptcha-errorTip,'
-                   + ' #aliyunCaptcha-sliding-text-box, #aliyunCaptcha-sliding-text');
-    let passed = false;
-    if (hook) {
-        const t = (hook.textContent || '').trim().toLowerCase();
-        passed = succ_markers.some(m => t.includes(m));
+    const challenge_markers = %MARKERS%;
+    const slot_texts = [];
+    for (const sel of ['#aliyunCaptcha-captcha-text', '#aliyunCaptcha-errorTip',
+                       '#aliyunCaptcha-sliding-text-box', '#aliyunCaptcha-sliding-text']) {
+        const e = q(sel);
+        if (e) {
+            const t = (e.textContent || '').trim();
+            if (t) slot_texts.push(t.toLowerCase());
+        }
     }
+    let passed = slot_texts.some(t => succ_markers.some(m => t.includes(m)));
     if (popup_visible || knob_visible || legacy_knob_visible) {
         // 挑战 UI 仍在 → 无需问「页面还有没有验证文案」，跳过全 DOM 扫描
         return {popup_visible: popup_visible, knob_visible: knob_visible,
@@ -191,20 +199,15 @@ _CHALLENGE_STATE_JS = """() => {
     // ① SDK 语言无关钩子（provider 已在用，最精确）；
     // ② 全 DOM 文案兜底（中英双语）。
     let challenge = null;
-    if (hook) {
-        const t = (hook.textContent || '').trim();
-        if (t) {
-            const low = t.toLowerCase();
-            if (!succ_markers.some(m => low.includes(m))) challenge = t;
-            else passed = true;
-        }
+    for (const t of slot_texts) {
+        if (succ_markers.some(m => t.includes(m))) continue;  // 成功文案不算挑战
+        if (challenge_markers.some(m => t.includes(m))) { challenge = t; break; }
     }
     if (!challenge) {
-        const markers = %MARKERS%;
         const ask = [...document.querySelectorAll('div,span,p,label,li')].some(e => {
             const s = (e.textContent || '').trim().toLowerCase();
             if (!s) return false;
-            return markers.some(m => s === m || s.includes(m));
+            return challenge_markers.some(m => s === m || s.includes(m));
         });
         if (ask) challenge = 'text';
     }
