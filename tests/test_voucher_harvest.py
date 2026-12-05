@@ -30,6 +30,10 @@ def _make_solver() -> SliderSolver:
     solver._bx_voucher = None
     solver.trajectory_mode = "auto"
     solver.page = None
+    # 0.16.14：人工等待期的轮询间隔压到毫秒级——原先硬编码 1.5s 时，
+    # 「N 轮后才出现通过信号」的用例只能靠墙钟预算兜底，跑满文件时因
+    # 负载抖动而 flaky（0.16.14 收尾实测：单跑通过、整文件跑失败）。
+    solver.MANUAL_POLL_INTERVAL_S = 0.02
     return solver
 
 
@@ -405,3 +409,184 @@ async def test_generated_loop_harvests_voucher_mid_retries():
     assert ok is True
     assert cookies == {"unb": "1", "x5sec": "mid_retry"}
     assert attempts["n"] == 2  # 第 2 次失败后即短路，不再烧第 3 次
+
+
+# ════════════════════════════════════════════════════════════
+#  0.16.14：拼图通过判据的「曾见过挑战」前置 + 中英双语文案
+# ════════════════════════════════════════════════════════════
+# 生产根因（2026-12-05）：`_fallback_or_fail` 的拼图判据只认**英文**文案，
+# z.ai 的验证码是**中文** → 「浮窗消失 + 无英文文案」在**第一次轮询**就成立
+# → 268ms 内假报 pass! → 返回 200 空壳 success（无 captchaVerifyParam、无
+# x5sec），调用方无法区分真假成功。
+#
+# 修复后的判据（三段组合，复用 ~/.zfind/slider_remote.py 已验证语义）：
+#   ① 有挑战存在的证据（曾见过挑战 UI，或 provider 曾选中）
+#   ② 当前无挑战 UI
+#   ③ 页面无验证文案（中英双语 + 过期态）
+
+
+class _StatePage:
+    """按脚本回放 page.evaluate 返回的页面态快照。"""
+
+    def __init__(self, states):
+        self._states = list(states)
+        self._i = 0
+
+    def is_closed(self):
+        return False
+
+    async def evaluate(self, *args, **kwargs):
+        if self._i < len(self._states):
+            state = self._states[self._i]
+            self._i += 1
+            return state
+        return self._states[-1]
+
+
+def _state(popup=False, knob=False, legacy=False, challenge=None, passed=False):
+    return {
+        "popup_visible": popup,
+        "knob_visible": knob,
+        "legacy_knob_visible": legacy,
+        "challenge": challenge,
+        "passed": passed,
+        "scanned": True,
+    }
+
+
+def _make_manual_wait_solver(states, provider=None):
+    solver = _make_solver()
+    # 轮询间隔已在 _make_solver 里压到 20ms，0.5s 预算足够观察多轮态变化
+    solver.MANUAL_VOUCHER_WAIT_S = 0.5
+    solver.SOLVE_WATCHDOG_TIMEOUT_S = 600.0
+    solver._provider = provider
+
+    async def _fake_cookies():
+        return {"unb": "1"}
+
+    solver._get_cookies = _fake_cookies
+    solver.page = _StatePage(states)
+    return solver
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_no_challenge_ever_seen_must_not_pass():
+    """回归 0.16.14 生产根因：页面**从未出现过**挑战 → 不得判 pass。
+
+    旧判据（浮窗消失 + 无英文文案）在第一次轮询就成立 → 268ms 假报
+    pass! → 200 空壳 success。修复后必须一路等到 manual wait 超时。
+    """
+    solver = _make_manual_wait_solver([_state(popup=False, knob=False)])
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert (ok, cookies) == (False, None)
+    names = [c.args[0] for c in solver._emit_telemetry_event.call_args_list]
+    assert "fallback_skipped" in names
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_seen_then_gone_without_text_passes():
+    """见过浮窗 → 收起 + 无验证文案 → 判 pass（正常人工拖过路径）。"""
+    solver = _make_manual_wait_solver([
+        _state(popup=True, knob=True),
+        _state(popup=False, knob=False, challenge=None),
+    ])
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert ok is True
+    assert cookies == {"unb": "1"}
+    steps = [c.args[1:3] for c in solver._emit_step.call_args_list]
+    assert ("manual_wait", "ok") in steps
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_seen_then_gone_with_chinese_text_must_not_pass():
+    """见过浮窗 → 收起但**中文**验证文案仍在 → 不得判 pass。
+
+    旧判据只认英文，中文文案恒被漏掉 → 误判通过。
+    """
+    solver = _make_manual_wait_solver([
+        _state(popup=True, knob=True),
+        _state(popup=False, knob=False, challenge="请完成安全验证"),
+    ])
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert (ok, cookies) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_expired_tip_must_not_pass():
+    """过期态文案「验证超时」→ 不得判 pass（挑战已失效，不是通过）。"""
+    solver = _make_manual_wait_solver([
+        _state(popup=True, knob=True),
+        _state(popup=False, knob=False, challenge="验证超时"),
+    ])
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert (ok, cookies) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_provider_selected_counts_as_evidence():
+    """provider 曾选中即证明页面确有验证码 → 「当前无挑战 UI + 无文案」可判 pass。
+
+    （provider 模式下滑块是 provider 自己操纵的，DOM 态可能来不及记录到
+    「曾可见」，provider 选中本身就是证据。）
+    """
+    provider = mock.MagicMock()
+    provider.name = "aliyun"
+    solver = _make_manual_wait_solver(
+        [_state(popup=False, knob=False, challenge=None)],
+        provider=provider,
+    )
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert ok is True
+    assert cookies == {"unb": "1"}
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_success_text_with_popup_still_visible_passes():
+    """SDK 通过后可能**保留**浮窗只把文案改成「验证通过」→ 判 pass。
+
+    对齐 provider 口径（_SUCCESS_PAT）。浮窗可见但 SDK 已报成功时，
+    不能因为「浮窗还在」就把已通过的页面当没通过，白等满 300s。
+    """
+    solver = _make_manual_wait_solver([
+        _state(popup=True, knob=True),
+        _state(popup=True, knob=False, challenge=None, passed=True),
+    ])
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert ok is True
+    assert cookies == {"unb": "1"}
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_popup_visible_without_success_text_must_not_pass():
+    """浮窗还在、文案也不是成功文案 → 挑战未结束 → 不得判 pass。"""
+    solver = _make_manual_wait_solver([
+        _state(popup=True, knob=True),
+        _state(popup=True, knob=False, challenge=None, passed=False),
+    ])
+
+    ok, cookies = await solver._fallback_or_fail("https://x/punish?x5secdata=1")
+    assert (ok, cookies) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_challenge_state_js_renders_markers_and_selectors():
+    """模板占位必须被渲染成合法 JS（选择器 + 中文标记 + 成功文案）。"""
+    from slidex.solver import _challenge_state_js
+
+    js = _challenge_state_js()
+    assert "%POPUP%" not in js
+    assert "%KNOB%" not in js
+    assert "%LEGACY%" not in js
+    assert "%MARKERS%" not in js
+    assert "%SUCCESS%" not in js
+    assert "#aliyunCaptcha-window-float" in js
+    assert "#nc_1_n1z" in js
+    assert "请完成安全验证" in js
+    assert "验证超时" in js
+    assert "验证通过" in js

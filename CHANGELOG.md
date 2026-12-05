@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.16.14] - 2026-12-05
+
+拼图通过判据三处缺陷：假成功（空壳 success）、固定定位浮窗漏判、provider 未识别时白烧 legacy 仪式。
+
+### Fixed
+- **假成功（空壳 success）**：`_fallback_or_fail` 的拼图判据此前是「浮窗消失 + 无英文文案」，
+  既缺「曾见过挑战」前置条件，又只认英文文案。z.ai 的验证码是中文 → 中文页面上文案恒判不存在
+  → **第一次轮询**就满足判据（生产实弹：legacy 失败 02:18:24.360 → `pass!` 02:18:24.628），
+  返回 200 `{"result":"success"}` 但 payload 里既无 `captchaVerifyParam` 也无 `x5sec`——调用方
+  无法区分真假成功。判据升级为三段组合：**有挑战证据**（曾见过挑战 UI 或 provider 曾选中）
+  **且无验证文案**（中英双语 + 过期态）**且挑战已结束**（UI 收起或 SDK 已改成功文案）。
+- **固定定位浮窗漏判**：可见性判定此前单押 `!!e.offsetParent`，而 `offsetParent` 对
+  `position: fixed` 元素恒为 `null`——aliyunCaptcha 浮窗（`#aliyunCaptcha-window-float`）
+  正是 fixed 定位，实测旧口径把**明明在屏上**的浮窗判成「已消失」。可见性口径改为
+  `getBoundingClientRect()` 几何 + display/visibility，与 provider
+  （`_EXPIRED_STATE_JS` 的 `vis()`）完全对齐。
+- **provider 未识别时白烧 legacy 仪式**：`_legacy_path_is_useless()` 原先只在
+  「provider 已选中且失败」时调用；`auto_detect` 返回 None 的分支直接落 legacy
+  → 经典 AWSC nc.js 选择器必然匹配不到 aliyunCaptcha knob → 白烧 15s 选择器等待 +
+  300s 人工等待。该分支现按**页面形态**判据（legacy 选择器零命中 + aliyunCaptcha 痕迹在页）
+  短路进被动恢复。
+- 成功文案「验证通过/验证成功」（provider `_SUCCESS_PAT` 口径）识别为**已通过**的正向证据：
+  SDK 通过后可能保留浮窗只改文案，此前会因「浮窗还在」把已通过的页面当没通过。
+
+### Added
+- `SLIDEX_MANUAL_POLL_INTERVAL`（默认 1.5s）：人工等待期轮询间隔由硬编码改为类属性，
+  回归测试可把等待期压到毫秒级，消除墙钟预算兜底导致的 flaky。
+
+### Verification
+- 回归专项：新增 8 例（从未见过挑战 / 见过→收起无文案 / 中文文案仍在 / 过期态 /
+  provider 选中即证据 / 成功文案且浮窗仍在 / 浮窗仍在且非成功文案 / 模板渲染），
+  修复前 5 例失败、修复后全绿。
+- 真实 DOM 验证（Chromium）：8 个页面形态用例全通过，含 `position: fixed` 浮窗可见性。
+- 全量 `pytest`：1485 passed / 20 skipped / 1 failed（`test_database_sync` 为
+  `feat/database-sync-hardening` 分支既有失败，与本次改动无关）。
+
 ## [0.16.13] - 2026-12-03
 
 数据库同步深度 review 修订：轮换保护、全轮 deadline、异常响应 fail-closed 与路径一致性。

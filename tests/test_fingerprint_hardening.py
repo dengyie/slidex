@@ -625,18 +625,28 @@ async def test_jigsaw_manual_wait_short_circuits_on_visible_float():
     """0.14.1 回归钉住：manual wait 的 jigsaw 判定 JS 端短路——浮窗仍可见
     （无 hidden class）时直接返回 false，全页文案扫描
     （querySelectorAll('div,span,p')）不执行；浮窗消失后才扫。同时钉住
-    manual_pass_wait 收割分支本身（0.13.4 红线：不得回退）。"""
+    manual_pass_wait 收割分支本身（0.13.4 红线：不得回退）。
+
+    0.16.14：判定 JS 从 `_fallback_or_fail` 内联字符串迁到模块级常量
+    `_CHALLENGE_STATE_JS`（`_challenge_state_js()` 渲染占位）——语义不变，
+    断言随之改到新位置。"""
     import inspect
-    from slidex.solver import SliderSolver
+    from slidex.solver import _CHALLENGE_STATE_JS, SliderSolver
 
     src = inspect.getsource(SliderSolver)
-    # 短路行必须存在（浮窗可见 → return false，不进 ask 扫描）。
-    # 0.14.2：可见性判定改 getComputedStyle（display/visibility/offsetParent
-    # 三路兜底），不再单押 aliyunCaptcha-hidden 类名。
-    assert "if (f) { const cs = getComputedStyle(f);" in src
-    assert "cs.display !== 'none'" in src and "cs.visibility !== 'hidden'" in src
-    assert "!!f.offsetParent" in src
-    assert "if (shown) return false;" in src.split("const cs = getComputedStyle")[1].split("const ask")[0]
+    js = _CHALLENGE_STATE_JS
+    # 短路行必须存在（浮窗可见 → 不进 ask 扫描）。
+    # 0.14.2：可见性判定改 getComputedStyle（display/visibility）+ 几何
+    # （getBoundingClientRect）兜底，不单押 aliyunCaptcha-hidden 类名。
+    # 0.16.14：口径进一步对齐 provider（_EXPIRED_STATE_JS 的 vis()）——
+    # 不能单押 offsetParent（对 position:fixed 浮窗恒为 null，会把「浮窗在」
+    # 判成「不在」）。
+    assert "const cs = getComputedStyle(e);" in js
+    assert "cs.display !== 'none'" in js and "cs.visibility !== 'hidden'" in js
+    assert "e.getBoundingClientRect()" in js
+    assert "r.width > 0 && r.height > 0" in js
+    assert "scanned: false" in js  # 挑战 UI 在即 → 跳过全 DOM 文案扫描
+    assert js.index("scanned: false") < js.index("querySelectorAll")
     # 0.13.4 收割分支红线：jigsaw 形态 manual_pass_wait 出口保留
     assert "jigsaw modal dismissed during manual wait" in src
     assert src.count('_success_outcome = "manual_pass_wait"') >= 2
