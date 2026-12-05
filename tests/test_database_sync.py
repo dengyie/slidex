@@ -262,6 +262,33 @@ def test_sync_preserves_newer_snapshot_when_stale_run_finishes_late(tmp_path):
     image_conn.close()
 
 
+def test_sync_retires_older_snapshot_when_current_id_is_newer(tmp_path):
+    """ID 时间腿的正常退役路径：当前 ID 比旧快照新时，旧快照应被回收。
+
+    与 stale-run 用例互为反面——修 0.16.15 双时间校验 bug 时防矫枉过正
+    （防线改成「永不删」会让远端快照无限堆积）。
+    """
+    training, image_memory, train_conn, image_conn = _sources(tmp_path)
+    drive = MemoryDrive()
+    older_id = "dbsync-20261203T080000Z-00000000"
+    _seed_snapshot(drive, older_id, "2026-12-03T08:00:00+00:00")
+    current_id = "dbsync-20261203T180000Z-00000009"
+
+    sync_databases(
+        client=drive,
+        source_paths={"training.db": training, "image_memory.db": image_memory},
+        remote_prefix="/db-backups",
+        snapshot_id=current_id,
+        poll_interval_s=0,
+        lock_path=tmp_path / "sync-lock",
+    )
+
+    assert f"/db-backups/{older_id}" in drive.removed
+    assert f"/db-backups/{older_id}/manifest.json" not in drive.files
+    train_conn.close()
+    image_conn.close()
+
+
 def test_sync_polls_same_id_until_delayed_overwrite_is_visible(tmp_path):
     training, image_memory, train_conn, image_conn = _sources(tmp_path)
     drive = MemoryDrive()

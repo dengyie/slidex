@@ -277,6 +277,17 @@ def _retire_old_snapshots(
         current_time = datetime.fromisoformat(current_created_at.replace("Z", "+00:00")).timestamp()
     except ValueError as exc:
         raise DatabaseSyncError("invalid current manifest timestamp") from exc
+    # 目录-ID 时间腿的对比基准是**当前 run 自己的快照 ID 时间**，不是当前
+    # manifest created_at（真实时钟）。manifest created_at 在 run 开工前捕获，
+    # 恒为「now」——旧快照的 ID 时间永远在过去，拿它跟 now 比永远不会触发
+    # 保留，防线沦为死代码（0.16.15 复盘：stale run 复现测试自 12-04 起稳定
+    # 失败，正是该腿失效的实证）。run 卡死晚完成时其 ID 时间仍停留在开工
+    # 时刻，晚于它的快照 ID 会在此被保留。
+    current_id_time = _snapshot_id_time(current_id)
+    if current_id_time is None:
+        # ID 时间无法解析时退回仅 manifest created_at 一腿（fail-closed 语义
+        # 不变：无法判时间就少删，不多删）。
+        current_id_time = current_time
     now = time.time()
     removed: list[str] = []
     for entry in entries:
@@ -337,7 +348,7 @@ def _retire_old_snapshots(
             except ValueError:
                 continue
             id_time = _snapshot_id_time(name)
-            if id_time is None or old_time >= current_time or id_time >= current_time:
+            if id_time is None or old_time >= current_time or id_time >= current_id_time:
                 continue
         else:
             # Only clean incomplete directories in our reserved namespace after
