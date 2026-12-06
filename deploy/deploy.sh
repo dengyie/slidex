@@ -26,7 +26,14 @@ cd "$(dirname "$0")/.."
 VERSION="${1:-$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')}"
 WHEEL="dist/slidex-$VERSION-py3-none-any.whl"
 
-echo "==> [1/6] build wheel (version $VERSION)"
+# 可复现构建：wheel 是 zip，条目时间戳默认取源文件 mtime —— 同一份源码两次
+# 构建 sha256 不同（2026-12-06 实测 7e10ce3f vs 29ad68b4）。而求解机发版脚本
+# 用 slidex-wheel.sha256 清单逐字校 sha，清单与 wheel 就永远对不上。
+# 固定 SOURCE_DATE_EPOCH（seed 缺省 = 当前 HEAD 提交时间，工作区版本用
+# SLIDEX_BUILD_EPOCH 覆盖）后两次构建逐字节一致（实测 7dc4de20 两次相同）。
+export SOURCE_DATE_EPOCH="${SLIDEX_BUILD_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
+
+echo "==> [1/6] build wheel (version $VERSION, SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH)"
 if [ -n "${1:-}" ] && ! git diff-index --quiet HEAD -- 2>/dev/null; then
   echo "    WARNING: 工作区有未提交改动，指定版本发布时请先提交/tag" >&2
 fi
@@ -37,6 +44,34 @@ rm -rf dist build/slidex
 
 echo "==> [2/6] upload"
 scp -q "$WHEEL" "$REMOTE:/tmp/"
+
+# 单元模板入仓（H5）：旧 deploy/slidex-captcha.service 写死退役机 gz-cvm 的
+# 10.144.144.8，且 deploy.sh 从不安装它 → 线上单元与仓库常年漂移，新机照
+# 仓库装也起不来。现在 repo 是唯一真源：模板 @SLIDEX_BIND_HOST@ 按本机 mesh
+# IP 渲染后幂等安装（内容相同跳过，变了先备份再换），daemon-reload 后再重启。
+echo "==> [2.5/6] render + install slidex-captcha.service (idempotent, backup)"
+RENDERED=$(mktemp -t slidex-captcha.service.XXXXXX)
+sed "s|@SLIDEX_BIND_HOST@|$MESH_IP|g" deploy/slidex-captcha.service > "$RENDERED"
+if grep -q '@SLIDEX_BIND_HOST@' "$RENDERED"; then
+  echo "    render failed: @SLIDEX_BIND_HOST@ still present (MESH_IP='$MESH_IP')" >&2
+  rm -f "$RENDERED"; exit 1
+fi
+scp -q "$RENDERED" "$REMOTE:/tmp/slidex-captcha.service.new"
+rm -f "$RENDERED"
+ssh "$REMOTE" "set -e
+  cur=/etc/systemd/system/slidex-captcha.service
+  new=/tmp/slidex-captcha.service.new
+  if [ -f \"\$cur\" ] && cmp -s \"\$cur\" \"\$new\"; then
+    echo '    unit unchanged'
+  else
+    if [ -f \"\$cur\" ]; then
+      $SUDO cp -a \"\$cur\" \"\$cur.bak-\$(date +%Y%m%d_%H%M%S)\"
+    fi
+    $SUDO install -m 644 \"\$new\" \"\$cur\"
+    echo '    unit installed (backup kept)'
+  fi
+  rm -f \"\$new\"
+  $SUDO systemctl daemon-reload"
 
 echo "==> [3/6] install + restart"
 ssh "$REMOTE" "set -e
@@ -107,7 +142,14 @@ PYEOF
 "
 
 echo "==> [5/6] health"
-ssh "$REMOTE" "curl -s --max-time 5 http://$MESH_IP:8077/health | head -c 200; echo"
+# 硬门禁：curl -f 拒非 2xx，且响应必须含 "ok":true。旧实现只打印（失败照发），
+# 服务没起来也继续走 [6/6]，最后靠 deep_check 才暴露——排障绕远。开 http_proxy
+# 的环境会经代理直出而探不到 mesh IP，故显式 --noproxy '*'。
+HEALTH=$(ssh "$REMOTE" "curl -fsS --noproxy '*' --max-time 8 http://$MESH_IP:8077/health" 2>&1) || {
+  echo "    health request failed: $HEALTH" >&2; exit 1; }
+echo "    $HEALTH" | head -c 200; echo
+echo "$HEALTH" | grep -q '"ok":true' || {
+  echo "    health not ok (missing \"ok\":true): $(echo "$HEALTH" | head -c 200)" >&2; exit 1; }
 
 echo "==> [6/6] deep_check"
 # check 脚本以本仓为唯一真源：每次部署先把 repo 版本同步到目标机，
@@ -120,10 +162,66 @@ ssh "$REMOTE" "set -o pipefail; SLIDEX_BASE=http://$MESH_IP:8077 $SUDO $VENV/bin
 
 # 数据库同步 timer 独立于 retention，避免清理任务与快照任务相互影响。
 # 先传单元文件，再安装启用；任一步失败都让部署显式失败。
-echo "==> install database sync timer"
-scp -q deploy/slidex-database-sync.service deploy/slidex-database-sync.timer "$REMOTE:/tmp/"
-ssh "$REMOTE" "$SUDO install -m 644 /tmp/slidex-database-sync.service /etc/systemd/system/slidex-database-sync.service && $SUDO install -m 644 /tmp/slidex-database-sync.timer /etc/systemd/system/slidex-database-sync.timer && rm -f /tmp/slidex-database-sync.service /tmp/slidex-database-sync.timer && $SUDO systemctl daemon-reload && $SUDO systemctl enable slidex-database-sync.timer && $SUDO systemctl restart slidex-database-sync.timer"
+# 备机（热备）必须 SLIDEX_SKIP_DB_SYNC=1：两台机器同时往同一个 MangoDrive
+# 前缀上传快照会互相覆盖（备机库基本是空的，覆盖 = 备份失真）。
+if [ "${SLIDEX_SKIP_DB_SYNC:-0}" = "1" ]; then
+  # 只 echo 是不够的：上一次以主站身份部署时装过并 enable 的 timer 会继续按点
+  # 上传，两台机器往同一 MangoDrive 前缀写 → 互相覆盖（备机库基本是空的，
+  # 覆盖 = 备份失真）。retention 也会往同一个 /archive 根写归档，同样要停。
+  echo "==> database sync + retention timers: DISABLED (SLIDEX_SKIP_DB_SYNC=1，热备不上传不归档)"
+  ssh "$REMOTE" "$SUDO systemctl disable --now slidex-database-sync.timer 2>/dev/null || true; $SUDO systemctl disable --now slidex-retention.timer 2>/dev/null || true"
+else
+  echo "==> install database sync timer"
+  scp -q deploy/slidex-database-sync.service deploy/slidex-database-sync.timer "$REMOTE:/tmp/"
+  ssh "$REMOTE" "$SUDO install -m 644 /tmp/slidex-database-sync.service /etc/systemd/system/slidex-database-sync.service && $SUDO install -m 644 /tmp/slidex-database-sync.timer /etc/systemd/system/slidex-database-sync.timer && rm -f /tmp/slidex-database-sync.service /tmp/slidex-database-sync.timer && $SUDO systemctl daemon-reload && $SUDO systemctl enable slidex-database-sync.timer && $SUDO systemctl restart slidex-database-sync.timer"
+
+  # 产物保留 timer（0.16.8 上线）此前只手工装过，deploy.sh 从不安装 → 新机/
+  # 重装后清理任务静默缺失，磁盘重新长满。与 db-sync 同款幂等安装。
+  echo "==> install retention timer"
+  scp -q deploy/slidex-retention.service deploy/slidex-retention.timer "$REMOTE:/tmp/"
+  ssh "$REMOTE" "$SUDO install -m 644 /tmp/slidex-retention.service /etc/systemd/system/slidex-retention.service && $SUDO install -m 644 /tmp/slidex-retention.timer /etc/systemd/system/slidex-retention.timer && rm -f /tmp/slidex-retention.service /tmp/slidex-retention.timer && $SUDO systemctl daemon-reload && $SUDO systemctl enable slidex-retention.timer && $SUDO systemctl restart slidex-retention.timer"
+fi
 
 # 不在发布门禁中强制上传数据库：若线上尚无库或 MangoDrive 暂时不可达，
 # 仍先保证应用版本可回滚；timer 会在下一次调度重试并由 journal 报错。
-echo "✔ deployed $VERSION (database sync timer installed)"
+
+# HA 探针入仓（H4）：探针脚本与 ha-probe.{service,timer} 此前只活在 huawei
+# 主机上（/opt/nace-egress/），全仓 0 命中——「主机即真源」导致改探针无人
+# 知晓、备机永远缺。现在 repo 是唯一真源，deploy.sh 幂等安装（内容相同跳过，
+# 变了先备份）。探针自身按 nace-egress 是否 active 自跳过，故同装到无 nace
+# 的备机也安全。
+echo "==> install HA probe (health_probe.sh + ha-probe.service/timer)"
+scp -q deploy/ha/health_probe.sh deploy/ha/ha-probe.service deploy/ha/ha-probe.timer "$REMOTE:/tmp/"
+ssh "$REMOTE" "set -e
+  probe=/opt/nace-egress/health_probe.sh
+  $SUDO install -d -m 755 /opt/nace-egress
+  if [ -f \"\$probe\" ] && cmp -s \"\$probe\" /tmp/health_probe.sh; then
+    echo '    probe unchanged'
+    rm -f /tmp/health_probe.sh
+  else
+    if [ -f \"\$probe\" ]; then $SUDO cp -a \"\$probe\" \"\$probe.bak-\$(date +%Y%m%d_%H%M%S)\"; fi
+    $SUDO install -m 700 /tmp/health_probe.sh \"\$probe\"
+    rm -f /tmp/health_probe.sh
+    echo '    probe installed (backup kept)'
+  fi
+  for u in ha-probe.service ha-probe.timer; do
+    cur=/etc/systemd/system/\$u; new=/tmp/\$u
+    if [ -f \"\$cur\" ] && cmp -s \"\$cur\" \"\$new\"; then
+      echo \"    \$u unchanged\"
+    else
+      if [ -f \"\$cur\" ]; then $SUDO cp -a \"\$cur\" \"\$cur.bak-\$(date +%Y%m%d_%H%M%S)\"; fi
+      $SUDO install -m 644 \"\$new\" \"\$cur\"
+      echo \"    \$u installed (backup kept)\"
+    fi
+    rm -f \"\$new\"
+  done
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now ha-probe.timer >/dev/null 2>&1 || true
+  $SUDO systemctl restart ha-probe.timer
+  systemctl is-active ha-probe.timer"
+
+if [ "${SLIDEX_SKIP_DB_SYNC:-0}" = "1" ]; then
+  echo "✔ deployed $VERSION (HA probe installed; database-sync + retention timers disabled by SLIDEX_SKIP_DB_SYNC=1)"
+else
+  echo "✔ deployed $VERSION (database sync + retention timers + HA probe installed)"
+fi

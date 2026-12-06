@@ -46,11 +46,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
-import shutil
+import stat
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -143,12 +145,14 @@ class RetentionManager:
         upload: Optional[bool] = None,
         dry_run: bool = False,
         now: Optional[float] = None,
+        lock_timeout_s: float = 30.0,
     ) -> None:
         self.client = client
         self.hot_days = hot_days if hot_days is not None else HOT_DAYS
         self.upload = upload if upload is not None else UPLOAD_ENABLED
         self.dry_run = dry_run
         self.now = now if now is not None else time.time()
+        self.lock_timeout_s = lock_timeout_s
 
     # ── 内部工具 ──────────────────────────────────────────────
 
@@ -158,29 +162,46 @@ class RetentionManager:
     def _upload_and_delete(
         self, local: Path, remote_path: str, report: RetentionReport
     ) -> None:
-        """上传 → 成功才删本地。上传失败则保留本地（核心纪律）。"""
-        size = _file_size(local)
+        """PUT 并通过远端 readback 确认 size 一致后才删本地。
+
+        核心纪律：**只有确认远端存在且大小一致才 unlink**；任何无法确认
+        （业务码失败、HTTP 失败、readback 大小不符、无客户端）一律保留本地
+        并告警。绝不能仅凭 HTTP 200 就删证据。
+        """
+        try:
+            original = local.stat()
+        except OSError:
+            report.kept_local.append(str(local))
+            return
+        size = original.st_size
         if self.dry_run:
             report.archived.append(str(local))
             report.bytes_freed += size
             return
-        if self.upload:
-            if self.client is None:
-                report.kept_local.append(str(local))
-                report.errors.append(f"no upload client for {local}")
-                return
-            ok = self.client.put_file(remote_path, local)
-            if not ok:
-                # 传失败 → 绝不删
-                report.kept_local.append(str(local))
-                return
-        else:
+        if not self.upload:
             report.errors.append(
                 f"upload disabled, local kept: {local}"
             )
             report.kept_local.append(str(local))
             return
+        if self.client is None:
+            report.kept_local.append(str(local))
+            report.errors.append(f"no upload client for {local}")
+            return
+        ok = self.client.put_file_verified(remote_path, local)
+        if not ok:
+            # 传失败或无法确认远端 → 绝不删
+            report.kept_local.append(str(local))
+            report.errors.append(
+                f"upload not verified, local kept: {local} -> {remote_path}"
+            )
+            return
         try:
+            current = local.stat()
+            if self._file_version(current) != self._file_version(original):
+                report.kept_local.append(str(local))
+                report.errors.append(f"local changed during upload, kept: {local}")
+                return
             local.unlink()
         except OSError as exc:
             report.kept_local.append(str(local))
@@ -188,6 +209,10 @@ class RetentionManager:
             return
         report.archived.append(str(local))
         report.bytes_freed += size
+
+    @staticmethod
+    def _file_version(info: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
     # ── 1. 失败现场截图 ──────────────────────────────────────
 
@@ -263,103 +288,167 @@ class RetentionManager:
     def cleanup_events(self) -> RetentionReport:
         """按天切分 events.jsonl：整日归档 + 上传，活跃尾部原地保留。
 
-        ``events.jsonl`` 是 append-only 全量流（4MB / 11186 行）。做法：
-        读全文 → 按行内 timestamp 归日 → 完整的历史日单独成片上传删除
-        → 窗口内（含今天）的行留在原文件里重写。
+        ``events.jsonl`` 是 append-only 全量流（4MB / 11186 行）。策略分三段，
+        **持锁期间绝不做网络 IO**（0.16.8 修复：之前把逐日上传放在
+        ``events.jsonl.lock`` 内，慢网络会超过写入方 30s 的等锁超时，写入方
+        拿不到锁会跳过写入 → 丢行）：
 
-        **并发安全（0.16.8 关键修复）**：整个「读 → 上传 → 替换」在
-        ``events.jsonl.lock`` 的排他锁内完成。``os.replace`` 换的是
-        **inode**——不持锁时，求解进程若在替换前 open 了旧 inode、
-        替换后才写入，那几行会写进已被 unlink 的旧 inode，**凭空消失**。
-        写入方（``solver._write_telemetry_record``）用同一把锁，
-        锁文件 inode 恒定 → 清理释放后写入方 open 到的是新 inode。
+        1. **持锁（毫秒级）**：读全文 → 按行内 timestamp 归日 → 算出待上传
+           批次快照，立即释放锁。
+        2. **不持锁**：逐日上传（网络慢也不再阻塞写入方）；只有 verified
+           上传（远端存在且 size 一致）的日子才进入「可删」集合。
+        3. **再持锁（毫秒级）**：重读**当前**文件，只删除「已确认上传」的
+           具体行（用计数器精确匹配，不按日期一刀切），再原子替换/删除。
+         - 上传窗口内新写入的行不在快照计数器里 → 绝不误删。
+         - 第二次拿不到锁 → 保守保留全部（宁可不删，下轮幂等重传）。
         """
         report = RetentionReport()
         base = telemetry_dir()
         path = base / "events.jsonl"
         if not path.is_file():
             return report
-        with file_lock(path):
-            return self._cleanup_events_locked(path, report)
 
-    def _cleanup_events_locked(self, path: Path, report: RetentionReport) -> RetentionReport:
-        cutoff = _cutoff_ts(self.hot_days, self.now)
+        # Phase 1：持锁读取 + 计算（无网络 IO）
+        with file_lock(path, timeout_s=self.lock_timeout_s) as acquired:
+            if not acquired:
+                report.errors.append(
+                    "events lock timeout during snapshot; local kept"
+                )
+                report.skipped.append(str(path))
+                return report
+            buckets = self._snapshot_events(path, report)
+        if buckets is None or not buckets:
+            return report
+
+        # Phase 2：释放锁后上传（慢网络不阻塞写入方）
+        uploaded: dict[str, list[bytes]] = {}
+        for day in sorted(buckets):
+            if self.dry_run:
+                body = b"".join(buckets[day])
+                report.archived.append(f"{path}#{day}")
+                report.bytes_freed += len(body)
+                continue
+            body = b"".join(buckets[day])
+            if not self.upload:
+                report.kept_local.append(f"{path}#{day}")
+                report.errors.append("upload disabled, events kept")
+                continue
+            if self.client is None:
+                report.kept_local.append(f"{path}#{day}")
+                report.errors.append("no upload client for events")
+                continue
+            ok = self.client.put_bytes_verified(
+                self._remote(
+                    "telemetry", "events",
+                    f"{day}-{hashlib.sha256(body).hexdigest()}.jsonl",
+                ), body
+            )
+            if not ok:
+                report.kept_local.append(f"{path}#{day}")
+                report.errors.append(
+                    f"events upload not verified, kept local: {path}#{day}"
+                )
+                continue
+            uploaded[day] = buckets[day]
+
+        if self.dry_run:
+            report.skipped.append(
+                f"{path} (kept {sum(len(v) for v in buckets.values())} cold lines in dry run)"
+            )
+            return report
+        if not uploaded:
+            report.skipped.append(f"{path} (nothing safely uploaded)")
+            return report
+
+        # Phase 3：重新持锁，重读当前文件，只删已确认上传的行
+        with file_lock(path, timeout_s=self.lock_timeout_s) as acquired:
+            if not acquired:
+                # 保守：本地全保留（远端已有副本，下轮幂等重传）
+                for day in uploaded:
+                    report.kept_local.append(f"{path}#{day}")
+                report.errors.append(
+                    "events lock timeout before prune; uploaded days kept locally"
+                )
+                return report
+            self._prune_events(path, uploaded, report)
+        return report
+
+    def _snapshot_events(
+        self, path: Path, report: RetentionReport
+    ) -> dict[str, list[bytes]] | None:
+        """持锁读取：返回「冷数据日 → 行」快照；无冷数据返回空 dict。"""
         cutoff = _cutoff_ts(self.hot_days, self.now)
         try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
+            raw = path.read_bytes()
         except OSError as exc:
             report.errors.append(f"read events.jsonl failed: {exc}")
-            return report
-        lines = raw.splitlines()
-        if not lines:
-            return report
-        buckets: Dict[str, List[str]] = {}
-        keep: List[str] = []
-        for line in lines:
-            if not line.strip():
+            return None
+        buckets: dict[str, list[bytes]] = {}
+        for line in raw.splitlines(keepends=True):
+            if not line.endswith(b"\n") or not line.strip():
                 continue
             ts = self._line_ts(line)
             if ts is None or ts >= cutoff:
-                # 解析不出/在窗口内 → 保留
-                keep.append(line)
+                # 解析不出/在窗口内 → 一律保留
                 continue
             buckets.setdefault(_day_key(ts), []).append(line)
         if not buckets:
             report.skipped.append(str(path))
-            return report
-        # 逐日上传；某日失败 → 该日全部留在本地（重写时并回 keep）
-        for day in sorted(buckets):
-            body = ("\n".join(buckets[day]) + "\n").encode("utf-8")
-            if self.dry_run:
-                report.archived.append(f"{path}#{day}")
-                report.bytes_freed += len(body)
-                continue
-            if self.upload:
-                if self.client is None:
-                    report.kept_local.append(f"{path}#{day}")
-                    report.errors.append("no upload client for events")
-                    keep.extend(buckets[day])
-                    continue
-                ok = self.client.put_bytes(
-                    self._remote("telemetry", "events", f"{day}.jsonl"), body
-                )
-                if not ok:
-                    report.kept_local.append(f"{path}#{day}")
-                    keep.extend(buckets[day])
-                    continue
+            return {}
+        return buckets
+
+    def _prune_events(
+        self,
+        path: Path,
+        uploaded: dict[str, list[bytes]],
+        report: RetentionReport,
+    ) -> None:
+        """Re-read under the lock and remove only verified snapshot occurrences."""
+        try:
+            current = path.read_bytes()
+        except OSError as exc:
+            report.errors.append(f"re-read events.jsonl failed: {exc}")
+            report.kept_local.extend(f"{path}#{day}" for day in uploaded)
+            return
+        remaining = Counter()
+        day_for_line = {}
+        for day, lines in uploaded.items():
+            remaining.update(lines)
+            day_for_line.update((line, day) for line in lines)
+        keep = []
+        removed_bytes = Counter()
+        for line in current.splitlines(keepends=True):
+            if remaining[line] > 0:
+                remaining[line] -= 1
+                removed_bytes[day_for_line[line]] += len(line)
             else:
-                report.kept_local.append(f"{path}#{day}")
-                report.errors.append("upload disabled, events kept")
-                keep.extend(buckets[day])
-                continue
-            report.archived.append(f"{path}#{day}")
-            report.bytes_freed += len(body)
-        if self.dry_run:
-            report.skipped.append(f"{path} (kept {len(keep)} recent lines)")
-            return report
-        if not keep:
-            # 全部都是冷数据：上传完即可删原文件
-            try:
-                path.unlink()
-            except OSError as exc:
-                report.errors.append(f"delete events.jsonl failed: {exc}")
-            return report
-        # 只剩热数据 → 原子重写
+                keep.append(line)
+        if not removed_bytes:
+            report.kept_local.extend(f"{path}#{day}" for day in uploaded)
+            report.errors.append("events changed before prune; uploaded days kept locally")
+            return
         tmp = path.with_suffix(".jsonl.tmp")
         try:
-            tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
+            if keep:
+                tmp.write_bytes(b"".join(keep))
+                os.replace(tmp, path)
+            else:
+                path.unlink()
         except OSError as exc:
             report.errors.append(f"rewrite events.jsonl failed: {exc}")
+            report.kept_local.extend(f"{path}#{day}" for day in uploaded)
             try:
-                tmp.unlink()
-            except OSError:
-                pass
-        report.skipped.append(f"{path} (kept {len(keep)} recent lines)")
-        return report
+                tmp.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                logger.debug("retention: cannot remove temporary file: %s", cleanup_exc)
+            return
+        for day, size in removed_bytes.items():
+            report.archived.append(f"{path}#{day}")
+            report.bytes_freed += size
+        report.skipped.append(f"{path} (kept {len(keep)} lines)")
 
     @staticmethod
-    def _line_ts(line: str) -> Optional[float]:
+    def _line_ts(line: str | bytes) -> float | None:
         """从事件行解析时间戳（timestamp 优先，其次 started_at/ts）。"""
         try:
             obj = json.loads(line)
@@ -403,7 +492,13 @@ class RetentionManager:
 
         ``_training.py`` 的正常链路是「上传成功即删本地」；若 mango-drive
         不可达，样本会留在本地无限堆积。本方法只处理**孤儿样本**
-        （目录里有 meta.json 且 age 超窗），先尝试上传，成功才删。
+        （目录里有 meta.json 且 age 超窗）：
+
+        - **枚举目录内全部普通文件**逐一 verified 上传（不再只盯固定的
+          4 个文件名——样本格式新增文件时也不能漏）；
+        - 任一文件无法确认上传 → **整个目录保留**（已确认的也不删）；
+        - 全部确认后**只删已确认远端的单个文件**，最后 ``rmdir`` 空目录；
+          禁止 ``shutil.rmtree``（目录内出现任何意外内容都宁可留下）。
         """
         report = RetentionReport()
         base = training_dir()
@@ -423,32 +518,94 @@ class RetentionManager:
             if mtime >= cutoff:
                 report.skipped.append(str(d))
                 continue
-            # 先算字节数（删完就统计不到了）
-            files = [d / n for n in ("meta.json", "trajectory.json", "bg.png", "piece.png")]
-            files = [f for f in files if f.exists()]
-            size = sum(_file_size(f) for f in files)
-            ok = True
-            for fp in files:
-                remote = self._remote("training", d.name, fp.name)
-                if self.dry_run:
-                    report.archived.append(str(fp))
-                    report.bytes_freed += _file_size(fp)
-                    continue
-                if not self.upload or self.client is None:
-                    report.kept_local.append(str(fp))
-                    ok = False
-                    continue
-                if not self.client.put_file(remote, fp):
-                    report.kept_local.append(str(fp))
-                    ok = False
-            if not ok:
-                # 有文件没传上去 → 整个样本目录保留，不删
+            # Include nested evidence, but never follow symlinks or special files.
+            try:
+                entries = sorted(d.rglob("*"))
+                inventory = {fp: fp.lstat() for fp in entries}
+            except OSError as exc:
+                report.kept_local.append(str(d))
+                report.errors.append(f"training scan failed, dir kept: {d}: {exc}")
                 continue
+            if any(
+                not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+                for info in inventory.values()
+            ):
+                report.kept_local.append(str(d))
+                report.errors.append(f"unsupported training entry, dir kept: {d}")
+                continue
+            files = [fp for fp, info in inventory.items() if stat.S_ISREG(info.st_mode)]
+            if any(inventory[fp].st_mtime >= cutoff for fp in files):
+                report.skipped.append(str(d))
+                continue
+            if not files:
+                continue
+            size = sum(_file_size(fp) for fp in files)
             if self.dry_run:
+                report.archived.append(str(d))
+                report.bytes_freed += size
                 continue
-            shutil.rmtree(d, ignore_errors=True)
-            report.bytes_freed += size
+            if not self.upload or self.client is None:
+                report.kept_local.append(str(d))
+                report.errors.append(
+                    f"training upload disabled/no client, dir kept: {d}"
+                )
+                continue
+            # 先全量 verified 上传；任一失败 → 整个目录保留（已确认的也不删）
+            confirmed: list[Path] = []
+            all_ok = True
+            for fp in files:
+                remote = self._remote("training", d.name, fp.relative_to(d).as_posix())
+                parent_ready = (
+                    fp.parent == d
+                    or self.client.ensure_dir(remote.rsplit("/", 1)[0])
+                )
+                if parent_ready and self.client.put_file_verified(remote, fp):
+                    confirmed.append(fp)
+                else:
+                    report.kept_local.append(str(fp))
+                    report.errors.append(
+                        f"training upload not verified, file kept: {fp}"
+                    )
+                    all_ok = False
+            if not all_ok:
+                continue
+            # A writer may have changed files while network IO was in progress.
+            if sorted(d.rglob("*")) != entries or any(
+                self._file_version(fp.lstat()) != self._file_version(info)
+                for fp, info in inventory.items()
+            ):
+                report.kept_local.append(str(d))
+                report.errors.append(f"training changed during upload, dir kept: {d}")
+                continue
+            # 全部确认 → 只删已确认的单个文件，最后 rmdir 空目录
+            deleted_size = 0
+            unlink_failed = False
+            for fp in confirmed:
+                fsize = _file_size(fp)
+                try:
+                    fp.unlink()
+                    deleted_size += fsize
+                except OSError as exc:
+                    report.kept_local.append(str(fp))
+                    report.errors.append(f"delete failed {fp}: {exc}")
+                    unlink_failed = True
+            if unlink_failed:
+                # 目录没删干净 → 留下（下轮重试删除，远端已幂等）
+                report.kept_local.append(str(d))
+                continue
+            try:
+                for directory in sorted(
+                    (fp for fp, info in inventory.items() if stat.S_ISDIR(info.st_mode)),
+                    key=lambda fp: len(fp.parts), reverse=True,
+                ):
+                    directory.rmdir()
+                d.rmdir()
+            except OSError as exc:
+                report.kept_local.append(str(d))
+                report.errors.append(f"rmdir failed {d}: {exc}")
+                continue
             report.archived.append(str(d))
+            report.bytes_freed += deleted_size
         return report
 
     # ── 总入口 ──────────────────────────────────────────────

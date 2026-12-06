@@ -205,7 +205,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
         logger.error(traceback.format_exc())
 
     finally:
-        if session_id in captcha_controller.websocket_connections:
+        # 只清理「仍属于本连接」的注册项：控制页可能同时开两条 WS（重连竞态），
+        # 后到连接会覆盖前一对象；前一条断开时若盲删，会把新连接一起摘掉。
+        if captcha_controller.websocket_connections.get(session_id) is websocket:
             del captcha_controller.websocket_connections[session_id]
         logger.info(f"WebSocket 会话结束: {session_id}")
 

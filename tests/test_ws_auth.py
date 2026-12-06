@@ -99,3 +99,43 @@ def test_ws_accepts_valid_token(ws_client):
         assert captcha_controller.websocket_connections.get("s1") is not None
 
     assert msg["type"] == "session_info"
+
+
+def test_ws_rejects_non_string_and_non_ascii_tokens(ws_client):
+    captcha_controller.active_sessions["s1"] = {"token": "right"}
+    for bad in (123, "tökén"):
+        def send(ws, token=bad):
+            ws.send_json({"type": "auth", "token": token})
+        _expect_policy_close(ws_client, "/api/captcha/ws/s1", send)
+
+
+def test_ws_cleanup_does_not_remove_newer_connection(ws_client):
+    """双连接竞态：旧连接断开时不能把新连接的注册表项一起删掉。"""
+    captcha_controller.active_sessions["s1"] = {
+        "token": "right",
+        "screenshot": "img",
+        "captcha_info": {},
+        "viewport": {},
+        "audit": [],
+    }
+
+    url = "/api/captcha/ws/s1"
+    cm1 = ws_client.websocket_connect(url)
+    ws1 = cm1.__enter__()
+    ws1.send_json({"type": "auth", "token": "right"})
+    assert ws1.receive_json()["type"] == "session_info"
+
+    cm2 = ws_client.websocket_connect(url)
+    ws2 = cm2.__enter__()
+    ws2.send_json({"type": "auth", "token": "right"})
+    assert ws2.receive_json()["type"] == "session_info"
+
+    # 旧连接先关闭：finally 里身份比对应拒绝删除新连接注册项。
+    ws1.close()
+    cm1.__exit__(None, None, None)
+    assert captcha_controller.websocket_connections.get("s1") is not None
+
+    # 新连接关闭后才清理
+    ws2.close()
+    cm2.__exit__(None, None, None)
+    assert captcha_controller.websocket_connections.get("s1") is None

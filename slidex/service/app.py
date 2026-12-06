@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import time
 from collections import deque
@@ -100,6 +101,9 @@ class TaskRecord:
     status: str = "processing"
     response: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+    # 求解失败业务码（1002=solve_timeout / 1004=busy / 500=internal ...）；
+    # v2 成功信封不变，fail 信封只在有值时多带一个 code 键（增量）。
+    error_code: Optional[int] = None
     diagnostics: Optional[Dict[str, Any]] = None
     created_at: float = field(default_factory=time.monotonic)
     finished_at: Optional[float] = None
@@ -114,6 +118,8 @@ class TaskRecord:
             return {"status": "success", "response": dict(self.response or {})}
         if self.status in {"fail", "failed", "error"}:
             body: Dict[str, Any] = {"status": "fail", "error": self.error or "solve failed"}
+            if self.error_code is not None:
+                body["code"] = self.error_code
             if self.diagnostics:
                 # 需求单 v2 §3.3：fail 响应附脱敏诊断，老客户端忽略未知键
                 body["diagnostics"] = dict(self.diagnostics)
@@ -144,22 +150,51 @@ class TaskStore:
         payload: Dict[str, Any],
         *,
         owner_fingerprint: Optional[str] = None,
-    ) -> TaskRecord:
+        admit: Optional[Any] = None,
+    ) -> Tuple[TaskRecord, bool]:
         async with self._lock:
             self._purge()
             existing = self._tasks.get(task_id)
             if existing is not None:
-                # taskId 是幂等键：重复创建返回原任务，绝不重复消耗求解资源
-                return existing
+                # taskId 是幂等键：同属主重复创建返回原任务，绝不重复消耗求解
+                # 资源；不同属主复用同一个 id 是冲突（409），不能把 A 的任务
+                # 当成 B 的幂等结果交出去。冲突/幂等判定必须在并发闸之前——
+                # 已满时不能先用 503 把「重复提交」和「跨属主冲突」盖掉。
+                if (
+                    owner_fingerprint is not None
+                    and existing.owner_fingerprint is not None
+                    and existing.owner_fingerprint != owner_fingerprint
+                ):
+                    raise HandlerFailure(
+                        kind="task_id_conflict",
+                        message="taskId already exists for a different owner",
+                        status_code=409,
+                        code=codes.INVALID_REQUEST,
+                    )
+                return existing, False
+            # admit() 在确认「确实要新建任务」之后才调用：若并发闸已满就抛
+            # solver_busy（503），不产生任务、不占许可。
+            releaser = None
+            if admit is not None:
+                releaser = await admit()
             record = TaskRecord(
                 task_id=task_id, captcha_type=captcha_type,
                 owner_fingerprint=owner_fingerprint,
             )
             self._tasks[task_id] = record
-            self._running[task_id] = asyncio.create_task(
-                self._run(record, runner, payload)
-            )
-            return record
+            try:
+                task = asyncio.create_task(self._run(record, runner, payload))
+            except Exception:
+                # 建任务失败时归还刚拿到的许可，避免泄漏名额。
+                if releaser is not None:
+                    releaser()
+                raise
+            self._running[task_id] = task
+            if releaser is not None:
+                # done 回调覆盖「取消发生在协程首步之前」的路径：此时 _run 的
+                # finally 不会执行，并发闸的许可必须由回调释放。
+                task.add_done_callback(lambda _fut: releaser())
+            return record, True
 
     async def get_owned(
         self, task_id: str, owner_fingerprint: Optional[str]
@@ -195,14 +230,17 @@ class TaskStore:
         except asyncio.TimeoutError:
             record.status = "fail"
             record.error = "solve_timeout: exceeded service budget"
+            record.error_code = codes.SOLVE_TIMEOUT
         except HandlerFailure as exc:
             record.status = "fail"
             record.error = f"{exc.kind}: {exc.message}"
+            record.error_code = exc.code
             record.diagnostics = (exc.data or {}).get("diagnostics") or None
         except Exception as exc:  # pragma: no cover - 兜底
             logger.warning(f"service: task {record.task_id} crashed: {exc}")
             record.status = "fail"
             record.error = f"solver_internal_error: {exc}"
+            record.error_code = codes.INTERNAL
         finally:
             record.finished_at = time.monotonic()
             self._running.pop(record.task_id, None)
@@ -274,6 +312,59 @@ class TaskStore:
                 pass
 
 
+class _KeyConcurrencyGate:
+    """按 owner（key 指纹）的非阻塞并发闸。
+
+    超过上限立即返回 ``solver_busy``（HTTP 503 / code=1004），调用方退避重试；
+    不做排队等待——打码链路宁可快失败换实例，也不把请求堆在服务端。信号量按
+    key 懒创建；释放会清空归零的 key，避免字典随 key 数量无限增长。
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+        self._active: Dict[str, int] = {}
+        self._semaphores: Dict[str, asyncio.Semaphore] = {}
+
+    async def try_acquire(self, key: str) -> bool:
+        active = self._active.get(key, 0)
+        if active >= self._limit:
+            return False
+        sem = self._semaphores.get(key)
+        if sem is None:
+            sem = asyncio.Semaphore(self._limit)
+            self._semaphores[key] = sem
+        # active < limit 时信号量必有许可，await 不会让出事件循环；检查与
+        # 扣减在同一轮内完成，无 TOCTOU 窗口。
+        await sem.acquire()
+        self._active[key] = active + 1
+        return True
+
+    def release(self, key: str) -> None:
+        sem = self._semaphores.get(key)
+        if sem is None:
+            return
+        sem.release()
+        remaining = self._active.get(key, 0) - 1
+        if remaining <= 0:
+            self._active.pop(key, None)
+            self._semaphores.pop(key, None)
+        else:
+            self._active[key] = remaining
+
+    def releaser(self, key: str) -> Any:
+        """返回幂等 release 回调：任务被取消（协程未启动）时 done 回调也会调用。"""
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self.release(key)
+
+        return _release
+
+
 def _response(
     status_code: int,
     *,
@@ -306,19 +397,39 @@ def _failure_response(failure: HandlerFailure) -> JSONResponse:
 
 
 class _Auth:
-    def __init__(self, keys: Sequence[str]) -> None:
-        self._keys = tuple(k for k in keys if k)
+    def __init__(self, keys: Sequence[str], *, allow_open: Optional[bool] = None) -> None:
+        candidates = [key for key in keys if isinstance(key, str) and key]
+        # compare_digest 对非 ASCII str 会抛 TypeError；配置侧先做 ASCII 校验，
+        # 坏 key 直接丢弃（全被丢弃即等同无 key，走 fail-closed），不把类型错误
+        # 变成 500。
+        self._keys = tuple(key for key in candidates if key.isascii())
+        dropped = len(candidates) - len(self._keys)
+        if dropped:
+            logger.warning(
+                f"service: ignored {dropped} non-ASCII API key(s) "
+                "(API keys must be ASCII strings)"
+            )
         if not self._keys:
+            # fail-closed：没有配置任何 key 时，只有显式 SLIDEX_ALLOW_OPEN=1
+            # 才允许开放模式；否则构造即失败，避免「漏配 key 就裸奔上线」。
+            if allow_open is None:
+                allow_open = env_bool("SLIDEX_ALLOW_OPEN", False)
+            if not allow_open:
+                raise RuntimeError(
+                    "service: no API key configured (SLIDEX_CAPTCHA_KEYS/CAPTCHA_RUN_KEY "
+                    "empty) and SLIDEX_ALLOW_OPEN is not enabled; configure at least one "
+                    "key, or explicitly set SLIDEX_ALLOW_OPEN=1 for local/intranet debugging"
+                )
             logger.warning(
                 "service: no API key configured (SLIDEX_CAPTCHA_KEYS/CAPTCHA_RUN_KEY empty); "
-                "running in open mode"
+                "running in open mode (SLIDEX_ALLOW_OPEN=1)"
             )
 
     def check(self, request: Request) -> None:
         if not self._keys:
             return
         token = _bearer_token(request)
-        if not token or not any(
+        if not _valid_token(token) or not any(
             hmac.compare_digest(token, key) for key in self._keys
         ):
             raise HandlerFailure(
@@ -337,14 +448,62 @@ class _Auth:
         if not self._keys:
             return None
         token = _bearer_token(request)
-        if not token:
+        if not _valid_token(token):
             return None
-        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(token.encode("ascii")).hexdigest()[:16]
+
+
+def _valid_token(token: Any) -> bool:
+    """鉴权 token 必须是 ASCII 字符串；非 str/非 ASCII 一律按非法凭据处理。
+
+    ``hmac.compare_digest`` 对非 ASCII str 会抛 TypeError（而不是返回 False）；
+    这里先做类型/字符集校验，保证坏输入只落 401，不把路由打崩。
+    """
+    return isinstance(token, str) and bool(token) and token.isascii()
+
+
+def _max_body_bytes() -> int:
+    return env_int("SLIDEX_MAX_BODY_BYTES", 1048576, minimum=1)
+
+
+def _payload_too_large(limit: int) -> HandlerFailure:
+    # codes.py 没有 413 业务码；HTTP 状态用 413，业务 code 落既有 400 语义，
+    # message 明确写出上限与环境变量名，调用方一眼能改。
+    return HandlerFailure(
+        kind="payload_too_large",
+        message=f"request body exceeds SLIDEX_MAX_BODY_BYTES ({limit} bytes)",
+        status_code=413,
+        code=codes.BAD_REQUEST,
+    )
 
 
 async def _read_json(request: Request) -> Dict[str, Any]:
+    limit = _max_body_bytes()
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_len = int(declared)
+        except ValueError:
+            declared_len = None
+        if declared_len is not None and declared_len > limit:
+            raise _payload_too_large(limit)
+    # Content-Length 缺失或不可信时流式累计；哪怕声明值合规，也按实际字节
+    # 兜底（分块传输/伪造头都能在这里被截断）。
+    chunks = []
+    total = 0
     try:
-        body = await request.json()
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > limit:
+                raise _payload_too_large(limit)
+            chunks.append(chunk)
+    except HandlerFailure:
+        raise
+    except Exception:
+        raise HandlerFailure.bad_request("request body could not be read") from None
+    raw = b"".join(chunks)
+    try:
+        body = json.loads(raw) if raw else None
     except Exception:
         raise HandlerFailure.bad_request("request body must be valid JSON") from None
     if not isinstance(body, dict):
@@ -374,6 +533,26 @@ def create_app(
     handler_registry = registry or HandlerRegistry(handlers)
     auth = _Auth(tuple(keys) if keys is not None else _configured_keys())
     store = TaskStore(ttl_s=task_ttl_s)
+    # 按 key 的并发闸只作用于浏览器型/非 PX 求解：PX 已有 solver 内部
+    # semaphore（SLIDEX_PX_CONCURRENCY），再叠一层会和它互相漂移。
+    per_key_limit = env_int("SLIDEX_MAX_CONCURRENT_PER_KEY", 4, minimum=1)
+    key_gate = _KeyConcurrencyGate(per_key_limit)
+    px_type_keys = {normalize_type(name) for name in PxPressHandler.type_names}
+
+    def _gate_key_for(owner: Optional[str]) -> str:
+        return owner or "__open__"
+
+    def _key_gate_needed(captcha_type: str) -> bool:
+        return normalize_type(captcha_type) not in px_type_keys
+
+    def _busy_failure() -> HandlerFailure:
+        return HandlerFailure(
+            kind="solver_busy",
+            message=f"too many concurrent solves for this key (limit {per_key_limit})",
+            retryable=True,
+            status_code=503,
+            code=codes.SOLVE_BUSY,
+        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -421,13 +600,13 @@ def create_app(
     async def solve(request: Request) -> JSONResponse:
         try:
             auth.check(request)
-        except HandlerFailure as exc:
+        except HandlerFailure:
             # 401 是调用方配置错误，不是求解失败——单列不计入 fail_24h
             store.record_caller_error()
             raise
         try:
             payload = await _read_json(request)
-        except HandlerFailure as exc:
+        except HandlerFailure:
             store.record_caller_error()
             raise
         type_name = normalize_type(payload.get("type") or payload.get("captchaType"))
@@ -436,12 +615,19 @@ def create_app(
             raise HandlerFailure.bad_request("type is required")
         try:
             handler = handler_registry.get(type_name)
-        except HandlerFailure as exc:
+        except HandlerFailure:
             # 未知 type 是调用方错误（4xx 类）：单列，不混进求解失败看板
             store.record_caller_error()
             raise
         body = dict(payload)
         body["type"] = type_name
+        gate_key = _gate_key_for(auth.owner_fingerprint(request))
+        acquired = False
+        if _key_gate_needed(type_name):
+            acquired = await key_gate.try_acquire(gate_key)
+            if not acquired:
+                store.record_outcome(False)
+                raise _busy_failure()
         try:
             data = await asyncio.wait_for(
                 handler.solve(body), timeout=_HARD_SOLVE_BUDGET_S
@@ -479,6 +665,10 @@ def create_app(
                 code=codes.INTERNAL,
                 status_code=500,
             ) from None
+        finally:
+            # 成功/超时/异常/取消都要归还许可；否则一次失败会永久吃掉一个名额。
+            if acquired:
+                key_gate.release(gate_key)
         store.record_outcome(True)
         return _response(200, code=codes.OK, msg="ok", data=data)
 
@@ -488,12 +678,12 @@ def create_app(
         # 单列不进 fail_24h（v1 分流后的路径对称，review F4）
         try:
             auth.check(request)
-        except HandlerFailure as exc:
+        except HandlerFailure:
             store.record_caller_error()
             raise
         try:
             payload = await _read_json(request)
-        except HandlerFailure as exc:
+        except HandlerFailure:
             store.record_caller_error()
             raise
         captcha_type = str(payload.get("captchaType") or payload.get("type") or "").strip()
@@ -502,7 +692,7 @@ def create_app(
             raise HandlerFailure.bad_request("captchaType is required")
         try:
             handler = handler_registry.get(captcha_type)
-        except HandlerFailure as exc:
+        except HandlerFailure:
             store.record_caller_error()
             raise
         task_id = str(payload.get("taskId") or "").strip()
@@ -516,13 +706,26 @@ def create_app(
             # 参数错误在创建时就暴露为 4xx，而不是让调用方轮询到 fail
             try:
                 validate(body)
-            except HandlerFailure as exc:
+            except HandlerFailure:
                 store.record_caller_error()
                 raise
 
+        owner = auth.owner_fingerprint(request)
+        gate_key = _gate_key_for(owner)
+
+        async def _admit() -> Optional[Any]:
+            if not _key_gate_needed(captcha_type):
+                return None
+            if not await key_gate.try_acquire(gate_key):
+                store.record_outcome(False)
+                raise _busy_failure()
+            return key_gate.releaser(gate_key)
+
+        # 幂等重复/跨属主冲突在 TaskStore.create 内、admit 之前判定：
+        # 已满的并发闸不会用 503 把 idempotent 200 / conflict 409 盖掉。
         await store.create(
             task_id, captcha_type, handler.solve, body,
-            owner_fingerprint=auth.owner_fingerprint(request),
+            owner_fingerprint=owner, admit=_admit,
         )
         return JSONResponse(status_code=200, content={"taskId": task_id})
 

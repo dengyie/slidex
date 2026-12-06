@@ -350,6 +350,55 @@ def test_sync_fails_if_no_databases_exist(tmp_path):
     assert not drive.files
 
 
+def test_sync_rejects_snapshot_id_with_impossible_calendar_date(tmp_path):
+    """快照 ID 正则合法但日历时间非法时，在任何上传/清理前明确拒绝。"""
+    training, image_memory, train_conn, image_conn = _sources(tmp_path)
+    drive = MemoryDrive()
+    with pytest.raises(DatabaseSyncError, match="valid UTC datetime"):
+        sync_databases(
+            client=drive,
+            source_paths={"training.db": training, "image_memory.db": image_memory},
+            remote_prefix="/db-backups",
+            snapshot_id="dbsync-20260230T180000Z-00000014",
+            lock_path=tmp_path / "sync-lock",
+        )
+    assert not drive.files
+    train_conn.close()
+    image_conn.close()
+
+
+def test_snapshot_id_time_returns_none_for_unparseable_timestamp():
+    assert sync_mod._snapshot_id_time("dbsync-20261301T250000Z-00000001") is None
+
+
+def test_sync_skips_all_retirement_if_current_id_time_unparseable(
+    tmp_path, monkeypatch
+):
+    """运行中遇到无法解析的 ID 时间时整轮跳过退役，不回退 current_time。"""
+    training, image_memory, train_conn, image_conn = _sources(tmp_path)
+    drive = MemoryDrive()
+    old_id = "dbsync-20261203T170000Z-00000000"
+    _seed_snapshot(drive, old_id, "2026-12-03T01:00:00+00:00")
+    # 输入 ID 日历格式本身合法；仅模拟运行期时间解析器不确定/失败。
+    monkeypatch.setattr(sync_mod, "_snapshot_id_time", lambda _value: None)
+    new_id = "dbsync-20261203T180000Z-00000015"
+
+    result = sync_databases(
+        client=drive,
+        source_paths={"training.db": training, "image_memory.db": image_memory},
+        remote_prefix="/db-backups",
+        snapshot_id=new_id,
+        poll_interval_s=0,
+        lock_path=tmp_path / "sync-lock",
+    )
+
+    assert not result.retired_snapshots
+    assert f"/db-backups/{old_id}" not in drive.removed
+    assert f"/db-backups/{old_id}/manifest.json" in drive.files
+    train_conn.close()
+    image_conn.close()
+
+
 def test_sync_fails_when_another_local_sync_holds_lock(tmp_path, monkeypatch):
     training, image_memory, train_conn, image_conn = _sources(tmp_path)
 

@@ -18,7 +18,6 @@ import asyncio
 import os
 import random
 import statistics
-import re
 
 import pytest
 
@@ -178,7 +177,7 @@ async def test_browser_injection_v2_effect():
         browser = await pw.chromium.launch(headless=True)
         page = await browser.new_page()
         # 注入前基线（裸 chromium）
-        raw = await page.evaluate(_AUDIT_JS)
+        await page.evaluate(_AUDIT_JS)
         # 提前关掉：注入是 init script，只能对新 page 生效
         await browser.close()
 
@@ -372,7 +371,6 @@ async def test_pre_slide_warmup_probe_failure_silent():
 @pytest.mark.asyncio
 async def test_warmup_toggle_env(monkeypatch):
     """SLIDEX_WARMUP=0 关闭（solver 类开关读 env）。"""
-    from slidex.solver import SliderSolver
     from slidex._env import env_bool
     monkeypatch.setenv("SLIDEX_WARMUP", "0")
     assert env_bool("SLIDEX_WARMUP", True) is False
@@ -656,4 +654,66 @@ async def test_jigsaw_manual_wait_short_circuits_on_visible_float():
     # 0.13.4 收割分支红线：jigsaw 形态 manual_pass_wait 出口保留
     assert "jigsaw modal dismissed during manual wait" in src
     assert src.count('_success_outcome = "manual_pass_wait"') >= 2
+
+
+@pytest.mark.asyncio
+async def test_challenge_judgement_lives_in_dedicated_module():
+    """0.16.15：判据搬进 slidex/challenge.py —— 单一真源 + 可单测的纯函数。
+
+    判据原先内联在 `_fallback_or_fail` 里，与 asyncio/浏览器生命周期耦合，
+    改一处无法证明没改坏另一处；调用方还得自己抄一份文案口径（且只抄了
+    英文，中文页恒 false → 假通过风险）。
+    """
+    import inspect
+
+    from slidex import challenge
+    from slidex.solver import SliderSolver
+
+    # ① 判据模块是纯函数模块：不 import 任何浏览器/异步运行时。
+    import ast
+
+    tree = ast.parse(inspect.getsource(challenge))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    for forbidden in ("playwright", "asyncio", "socket", "urllib", "requests"):
+        assert forbidden not in imported, f"判据模块不应依赖 {forbidden}"
+    assert imported <= {"json", "typing", "__future__"}, imported
+
+    # ② 三段组合判据只有一份实现，且是模块级纯函数。
+    assert hasattr(challenge, "judge_jigsaw_pass")
+    assert inspect.isfunction(challenge.judge_jigsaw_pass)
+    judge_src = inspect.getsource(challenge.judge_jigsaw_pass)
+    # 「浮窗收起」与「无挑战文案」两段必须在函数体内各自成段——
+    # 若哪天有人把判据搬回 solver，这里会红。
+    assert "challenge" in judge_src and "passed" in judge_src
+
+    # ③ solver 侧只做调用，不再自带判据副本。
+    solver_src = inspect.getsource(SliderSolver)
+    assert "judge_jigsaw_pass" in solver_src
+    # 旧的「浮窗消失 + 无文案」两条件内联判据已不存在
+    assert "has_evidence and not challenge_now" not in solver_src
+
+    # ④ 页面态 JS 带验证码痕迹字段（fail-fast 判据的输入）。
+    assert "hooks_present" in challenge.CHALLENGE_STATE_JS
+    assert "sdk_loaded" in challenge.CHALLENGE_STATE_JS
+
+
+@pytest.mark.asyncio
+async def test_no_challenge_fail_fast_is_wired_into_manual_wait():
+    """0.16.15：人工等待分支必须真的接上 fail-fast（不是只写了个函数）。"""
+    import inspect
+
+    from slidex.solver import SliderSolver
+
+    src = inspect.getsource(SliderSolver._fallback_or_fail)
+    assert "page_has_no_captcha_evidence" in src
+    assert "no_challenge_polls" in src
+    assert "no_challenge_present" in src
+    # 门槛可由 env 覆盖（排障/演练要能调）
+    assert SliderSolver.NO_CHALLENGE_MIN_POLLS >= 1
+    assert SliderSolver.NO_CHALLENGE_GRACE_S > 0
 

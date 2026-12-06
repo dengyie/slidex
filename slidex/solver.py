@@ -43,7 +43,8 @@ from slidex._behavior_prep import (
     pre_slide_warmup,
     hover_slider,
 )
-from slidex._env import env_bool, env_float
+from slidex._env import env_bool, env_float, env_int
+from slidex import challenge
 from slidex._nav import is_nav_timeout
 from slidex._gestures import GestureSession, generate_archetype
 from slidex._trajectory import slide_end_hold_range
@@ -63,7 +64,7 @@ from slidex._chromium_lifecycle import (
 from slidex._async_budget import await_with_budget
 from slidex._cookies import cookie_domain_for_url, parse_cookie_header, select_cookies_for_url
 from slidex._frames import iter_search_targets, query_in_targets, wait_in_targets
-from slidex._slide_geometry import clamp_travel, points_from_recorded
+from slidex._slide_geometry import clamp_travel
 from slidex._slide_result import (
     UPSTREAM_REJECT_CODE,
     interpret_slide_json,
@@ -77,6 +78,11 @@ from slidex._success_record import (
     capture_fingerprint,
     persist_success_record,
 )
+
+# 0.16.17：遥测写入拿不到文件锁时的告警限流（每进程只告警一次，避免
+# 多轮求解把日志刷爆）。拿不到锁的写入会落进即将被原子替换的旧 inode，
+# 必须整条丢弃而不是继续 open("a")。
+_telemetry_lock_warned = False
 
 
 # ════════════════════════════════════════════════════════════
@@ -95,141 +101,22 @@ DEFAULT_SELECTORS = {
 
 
 # ════════════════════════════════════════════════════════════
-#  挑战文案标记（0.16.14）——「页面仍挂验证文案」的判据
+#  挑战判据（0.16.15 起唯一真源 = slidex.challenge）
 # ════════════════════════════════════════════════════════════
-# 0.16.14 根因：拼图通过判据只认**英文**文案
-# （'Please complete security verification' / 'Please drag the slider to
-# complete the puzzle'），而 z.ai 的验证码是**中文**（SDK upLang.cn 实弹：
-# POPUP_TITLE='请完成安全验证'、PUZZLE_TIP='请拖动滑块完成拼图'、
-# INPAINTING_TIP='请拖动滑块还原整张图片'）。中文页面上 ask 恒为 false
-# → 「浮窗消失 + 无文案」在**第一次轮询**就成立 → 268ms 内假报 pass!
-# （生产实弹：legacy 失败 02:18:24.360 → pass! 02:18:24.628），返回的
-# 200 {"result":"success"} 里既无 captchaVerifyParam 也无 x5sec——调用方
-# 无法区分真假成功（空壳成功）。
-#
-# 这里补齐中英双语 + 过期态标记（口径对齐
-# providers/aliyun_captcha_js.py::_EXPIRED_TIP_MARKERS 与
-# tools/probe_expired_sdk.py 的 upLang.cn 权威串，不另造常量）。
-_CHALLENGE_TEXT_MARKERS = (
-    # ── 中文（z.ai upLang.cn 权威口径）──
-    "请完成安全验证",
-    "请拖动滑块完成拼图",
-    "请拖动滑块还原整张图片",
-    "请按住滑块",
-    "点击开始验证",
-    # ── 过期态（对齐 _EXPIRED_TIP_MARKERS）──
-    "验证超时",
-    "超时，请",
-    "请关闭后重试",
-    "请点击重试",
-    # ── 英文（保留旧口径）──
-    "please complete security verification",
-    "please drag the slider to complete the puzzle",
-    "timed out",
-    "close and retry",
-    "click to retry",
-)
-
-# 成功文案（对齐 providers/aliyun_captcha_js.py::_SUCCESS_PAT）：
-# 通过后 SDK 可能**保留**浮窗只把文案改成「验证通过」——所以「浮窗还在」
-# 不等于没过，这些串是「已经过了」的正向证据，必须与挑战文案区分开。
-_CHALLENGE_SUCCESS_MARKERS = (
-    "验证通过",
-    "验证成功",
-    "verification success",
-    "verified",
-)
-
-# 挑战 UI 选择器（语言无关）：
-#   aliyunCaptcha.js —— 弹窗浮窗 + knob
-#   经典 AWSC nc.js  —— legacy knob（判「挑战仍在」用，见 _legacy_path_is_useless）
-_CHALLENGE_UI_SELECTORS = {
-    "popup": "#aliyunCaptcha-window-float, #aliyunCaptcha-window-popup",
-    "knob": "#aliyunCaptcha-sliding-slider, #aliyunCaptcha-sliding-body",
-    "legacy_knob": "#nc_1_n1z, .nc_iconfont, .btn_slide, .sm-btn",
-}
-
-# 0.16.14：拼图形态的页面态快照——一次 evaluate 拿全「浮窗/knob/legacy knob
-# 可见性 + 验证文案 + 成功文案」，避免多次 querySelector 往返（0.14.2 起的
-# 短路优化保留：挑战 UI 还在时**不**扫全 DOM 文案，那是最重的一步）。
-#
-# 可见性口径**对齐 provider**（providers/aliyun_captcha_js.py::_EXPIRED_STATE_JS
-# 的 vis()）：getBoundingClientRect 几何 + display/visibility。
-# 不能单押 `offsetParent`——它对 `position: fixed` 元素恒为 null，而
-# aliyunCaptcha 的浮窗（#aliyunCaptcha-window-float）正是 fixed 定位：
-# 用 offsetParent 会把「浮窗明明在」判成「不在」→ 既采不到「曾见过挑战」
-# 的证据，又会误放行假通过。
-_CHALLENGE_STATE_JS = """() => {
-    const vis = e => { if (!e) return false;
-        const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
-        return r.width > 0 && r.height > 0 && cs.display !== 'none'
-               && cs.visibility !== 'hidden'; };
-    const q = s => document.querySelector(s);
-    const popup = q('%POPUP%');
-    const knob = q('%KNOB%');
-    const legacy = q('%LEGACY%');
-    const popup_visible = vis(popup);
-    const knob_visible = vis(knob);
-    const legacy_knob_visible = vis(legacy);
-    // 成功文案（provider 同款口径 _SUCCESS_PAT）：验证通过/验证成功。
-    // 通过后 SDK 可能**保留**浮窗只改文案——所以「浮窗还在」不等于没过。
-    // 四个文案槽位**分别**读（对齐 provider 的 sliding_text /
-    // sliding_text_box / error_tip / captcha_text 四路），不能合成一条
-    // querySelectorAll —— 逗号选择器只返回文档序第一个命中元素，会漏掉
-    // 真正承载成功/挑战文案的那一个。
-    const succ_markers = %SUCCESS%;
-    const challenge_markers = %MARKERS%;
-    const slot_texts = [];
-    for (const sel of ['#aliyunCaptcha-captcha-text', '#aliyunCaptcha-errorTip',
-                       '#aliyunCaptcha-sliding-text-box', '#aliyunCaptcha-sliding-text']) {
-        const e = q(sel);
-        if (e) {
-            const t = (e.textContent || '').trim();
-            if (t) slot_texts.push(t.toLowerCase());
-        }
-    }
-    let passed = slot_texts.some(t => succ_markers.some(m => t.includes(m)));
-    if (popup_visible || knob_visible || legacy_knob_visible) {
-        // 挑战 UI 仍在 → 无需问「页面还有没有验证文案」，跳过全 DOM 扫描
-        return {popup_visible: popup_visible, knob_visible: knob_visible,
-                legacy_knob_visible: legacy_knob_visible, challenge: null,
-                passed: passed, scanned: false};
-    }
-    // 挑战 UI 已收起 → 扫验证文案。
-    // ① SDK 语言无关钩子（provider 已在用，最精确）；
-    // ② 全 DOM 文案兜底（中英双语）。
-    let challenge = null;
-    for (const t of slot_texts) {
-        if (succ_markers.some(m => t.includes(m))) continue;  // 成功文案不算挑战
-        if (challenge_markers.some(m => t.includes(m))) { challenge = t; break; }
-    }
-    if (!challenge) {
-        const ask = [...document.querySelectorAll('div,span,p,label,li')].some(e => {
-            const s = (e.textContent || '').trim().toLowerCase();
-            if (!s) return false;
-            return challenge_markers.some(m => s === m || s.includes(m));
-        });
-        if (ask) challenge = 'text';
-    }
-    return {popup_visible: false, knob_visible: false, legacy_knob_visible: false,
-            challenge: challenge, passed: passed, scanned: true};
-}"""
+# 0.16.15：判据从本文件搬到 slidex/challenge.py —— 可单测的纯函数模块。
+# 本处只保留 `_CHALLENGE_STATE_JS` 一个**模块级同名别名**（既有测试与历史
+# 引用照旧可用），判据本身只有一份实现，不再两处漂移。
+_CHALLENGE_STATE_JS = challenge.CHALLENGE_STATE_JS
 
 
 def _challenge_state_js() -> str:
-    """把选择器与文案标记渲染进 _CHALLENGE_STATE_JS。
+    """页面态快照 JS（渲染选择器与文案标记）。
 
     0.16.14：常量与 JS 模板分离，模板里用 %POPUP%/%KNOB%/%LEGACY%/%MARKERS%
     /%SUCCESS% 占位，避免在 Python 字符串里手拼 JS 字面量（引号转义地狱）。
+    0.16.15：实现搬进 slidex/challenge.py，本函数只做转发。
     """
-    return (
-        _CHALLENGE_STATE_JS
-        .replace("%POPUP%", _CHALLENGE_UI_SELECTORS["popup"])
-        .replace("%KNOB%", _CHALLENGE_UI_SELECTORS["knob"])
-        .replace("%LEGACY%", _CHALLENGE_UI_SELECTORS["legacy_knob"])
-        .replace("%MARKERS%", json.dumps(list(_CHALLENGE_TEXT_MARKERS), ensure_ascii=False))
-        .replace("%SUCCESS%", json.dumps(list(_CHALLENGE_SUCCESS_MARKERS), ensure_ascii=False))
-    )
+    return challenge.challenge_state_js()
 
 
 class SliderSolver(ProviderSolverMixin):
@@ -266,6 +153,15 @@ class SliderSolver(ProviderSolverMixin):
     # 的用例必须靠墙钟预算兜底，跑满文件时因负载抖动而 flaky。
     MANUAL_POLL_INTERVAL_S = env_float("SLIDEX_MANUAL_POLL_INTERVAL", 1.5,
                                         minimum=0.01, maximum=30.0)
+    # 0.16.15 fail-fast 门槛（页面彻底没有验证码 → 不必烧满人工等待预算）：
+    # 连续 N 次轮询都取不到任何验证码痕迹，且已过宽限期 S 秒 → 立即放弃。
+    # 默认值来自 slidex/challenge.py（判据唯一真源），env 可覆盖（排障/演练）。
+    NO_CHALLENGE_MIN_POLLS = env_int("SLIDEX_NO_CHALLENGE_MIN_POLLS",
+                                      challenge.NO_CHALLENGE_MIN_POLLS,
+                                      minimum=1, maximum=100)
+    NO_CHALLENGE_GRACE_S = env_float("SLIDEX_NO_CHALLENGE_GRACE_S",
+                                     challenge.NO_CHALLENGE_GRACE_S,
+                                     minimum=0.0, maximum=600.0)
     # 0.14.0 指纹加固：拖拽前行为预热开关（默认开）。预热在 _wait_slider 与
     # _do_slide 之间插入一次页面内浏览行为（微动鼠标/滚动/滑块 hover）——
     # 事件序列指纹不只在拖动本身，「零页内行为 + 即时精准抓取」是强信号。
@@ -537,7 +433,18 @@ class SliderSolver(ProviderSolverMixin):
             # （换 inode）。不持锁的话，open 旧 inode → 清理 replace →
             # 本次写入落进已被 unlink 的旧 inode → 那几行凭空消失。
             # 锁文件 inode 恒定，清理释放后写入方 open 到的是新 inode。
-            with file_lock(events_path):
+            # 0.16.17：拿不到锁（超时 / 无 fcntl）时**不得**继续 open("a")——
+            # 否则照样写进待替换的旧 inode。丢弃本次写入并限流告警。
+            global _telemetry_lock_warned
+            with file_lock(events_path) as acquired:
+                if not acquired:
+                    if not _telemetry_lock_warned:
+                        _telemetry_lock_warned = True
+                        logger.warning(
+                            f"[{self.pure_user_id}] telemetry lock timeout — "
+                            "discarding this record (subsequent drops are silent)"
+                        )
+                    return
                 with events_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except Exception as e:
@@ -1379,6 +1286,10 @@ class SliderSolver(ProviderSolverMixin):
             # 此前代码从未建立这个前提 → 页面根本没有验证码时，第一次轮询
             # 就满足「浮窗消失 + 无英文文案」→ 假报 pass!。
             seen_challenge = False
+            # 0.16.15 fail-fast 计数：连续「页面彻底没有验证码痕迹」的轮次。
+            no_challenge_polls = 0
+            wait_abort_reason = None
+            wait_started = loop.time()
             while loop.time() < deadline:
                 if self.page is not None and callable(getattr(self.page, "is_closed", None)) and self.page.is_closed():
                     logger.warning(f"[{self.pure_user_id}] page closed during manual wait")
@@ -1432,6 +1343,8 @@ class SliderSolver(ProviderSolverMixin):
                 # ③ 里的「成功文案」分支对齐 provider 口径：通过后 SDK 可能
                 # 保留浮窗只改文案（_SUCCESS_PAT「验证通过」），此时浮窗可见
                 # 但挑战已结束——不能因为「浮窗还在」就把已通过当没通过。
+                # 0.16.15：判据搬进 slidex/challenge.py（judge_jigsaw_pass），
+                # 本处只做调用 + 归因日志——判据只有一份实现，可直接单测。
                 if self.page is not None and not self.page.is_closed():
                     try:
                         state = await self.page.evaluate(_challenge_state_js())
@@ -1441,15 +1354,16 @@ class SliderSolver(ProviderSolverMixin):
                         if state.get("popup_visible") or state.get("knob_visible") \
                                 or state.get("legacy_knob_visible"):
                             seen_challenge = True
-                        has_evidence = seen_challenge or getattr(self, "_provider", None) is not None
-                        challenge_now = bool(state.get("challenge"))
-                        ui_cleared = not (state.get("popup_visible")
-                                          or state.get("knob_visible")
-                                          or state.get("legacy_knob_visible"))
-                        if has_evidence and not challenge_now and (ui_cleared or state.get("passed")):
+                        passed, pass_reason = challenge.judge_jigsaw_pass(
+                            state,
+                            seen_challenge=seen_challenge,
+                            provider_selected=getattr(self, "_provider", None) is not None,
+                        )
+                        if passed:
                             self._success_outcome = "manual_pass_wait"
                             logger.success(
-                                f"[{self.pure_user_id}] pass! (jigsaw modal dismissed during manual wait)")
+                                f"[{self.pure_user_id}] pass! (jigsaw modal dismissed during manual wait,"
+                                f" reason={pass_reason})")
                             await self._export_human_drag_recording(verify_url)
                             self._emit_step("solve", "manual_wait", "ok")
                             try:
@@ -1457,9 +1371,36 @@ class SliderSolver(ProviderSolverMixin):
                             except Exception:
                                 cookies = None
                             return True, cookies
+                        # 0.16.15 fail-fast：页面**彻底没有**验证码痕迹
+                        # （DOM 痕迹与 SDK 全局都缺席）且从未见过挑战、
+                        # provider 也未选中 → 这页没有验证码、也不可能再有，
+                        # 人工等待没有意义。继续等只是白烧预算（0.16.14
+                        # 实测 145.9s 诚实失败，调用方 SOLVE_TIMEOUT_S=180
+                        # 因此没有余量去试备站）。门槛见 challenge.py 的
+                        # NO_CHALLENGE_MIN_POLLS / NO_CHALLENGE_GRACE_S。
+                        if challenge.page_has_no_captcha_evidence(state) \
+                                and not seen_challenge \
+                                and getattr(self, "_provider", None) is None:
+                            no_challenge_polls += 1
+                        else:
+                            no_challenge_polls = 0
+                        if (no_challenge_polls >= self.NO_CHALLENGE_MIN_POLLS
+                                and (loop.time() - wait_started) >= self.NO_CHALLENGE_GRACE_S):
+                            wait_abort_reason = "no_challenge_present"
+                            logger.warning(
+                                f"[{self.pure_user_id}] manual wait aborted: no captcha on page "
+                                f"({no_challenge_polls} polls, {loop.time() - wait_started:.1f}s)")
+                            break
                 await asyncio.sleep(self.MANUAL_POLL_INTERVAL_S)
-            logger.warning(f"[{self.pure_user_id}] manual wait expired without a pass")
-            self._emit_step("solve", "manual_wait", "failed", reason="no_manual_pass")
+            # 0.16.15：区分「等满预算仍未通过」与「页面根本没有验证码而提前
+            # fail-fast 中止」——两者的归因不同，排障时不能混为一谈。
+            if wait_abort_reason:
+                logger.warning(
+                    f"[{self.pure_user_id}] manual wait aborted: {wait_abort_reason}")
+                self._emit_step("solve", "manual_wait", "failed", reason=wait_abort_reason)
+            else:
+                logger.warning(f"[{self.pure_user_id}] manual wait expired without a pass")
+                self._emit_step("solve", "manual_wait", "failed", reason="no_manual_pass")
             self._emit_telemetry_event("fallback_skipped", reason="cdp_mode")
             self._emit_step("remote", "remote_fallback", "skipped", reason="cdp_mode")
             return False, None
@@ -1593,6 +1534,10 @@ class SliderSolver(ProviderSolverMixin):
                                     )
                         except Exception as e:
                             logger.warning(f"[{self.pure_user_id}] trajectory record failed: {e}")
+                        # 0.16.17：远程人工兜底也是成功出口，必须标记 outcome
+                        # （否则 successes.jsonl 记成 unknown，复盘无法区分
+                        # 「自动通过」与「远程人工通过」）。
+                        self._success_outcome = "remote_pass"
                         return True, cookies
                     await asyncio.sleep(poll_interval)
                 except Exception as e:

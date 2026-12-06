@@ -213,14 +213,25 @@ def _entry_is_dir(entry: dict) -> bool:
     return bool(entry.get("is_dir")) or entry.get("type") in ("dir", "directory")
 
 
-def _snapshot_id_time(snapshot_id: str) -> Optional[float]:
+def _parse_snapshot_stamp(snapshot_id: str) -> datetime | None:
+    """解析 snapshot_id 内嵌的 UTC 时间戳，非法/无法解析返回 None。
+
+    只靠 ``_SNAPSHOT_RE`` 的 ``[0-9]{8}`` 不够：``20261301T250000Z``（月 13、
+    时 25）也能匹配正则，却是非法日期。必须用 ``datetime.strptime`` 实际解析，
+    否则非法日期会污染退役判断（0.16.X 复盘：stale-run 保护被非法日期绕过）。
+    """
+    if not isinstance(snapshot_id, str) or not _SNAPSHOT_RE.fullmatch(snapshot_id):
+        return None
     try:
         stamp = snapshot_id.removeprefix("dbsync-")[:16]
-        return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=timezone.utc
-        ).timestamp()
+        return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return None
+
+
+def _snapshot_id_time(snapshot_id: str) -> float | None:
+    dt = _parse_snapshot_stamp(snapshot_id)
+    return dt.timestamp() if dt is not None else None
 
 
 def _remove_verified(
@@ -285,9 +296,13 @@ def _retire_old_snapshots(
     # 时刻，晚于它的快照 ID 会在此被保留。
     current_id_time = _snapshot_id_time(current_id)
     if current_id_time is None:
-        # ID 时间无法解析时退回仅 manifest created_at 一腿（fail-closed 语义
-        # 不变：无法判时间就少删，不多删）。
-        current_id_time = current_time
+        # fail-closed：当前 run 的 ID 时间无法解析时，不能退回 current_time 当
+        # 基准（那会让 stale-run 的目录-ID 时间腿退化为死代码）。宁可整轮不删。
+        logger.warning(
+            "database sync: current snapshot id time unparseable (%s); "
+            "skipping retirement (no snapshots removed)", current_id,
+        )
+        return []
     now = time.time()
     removed: list[str] = []
     for entry in entries:
@@ -354,7 +369,7 @@ def _retire_old_snapshots(
             # Only clean incomplete directories in our reserved namespace after
             # their timestamp is safely outside the orphan grace period.
             old_time = _snapshot_id_time(name)
-            if old_time is None or now - old_time < orphan_age_s:
+            if old_time is None or old_time >= current_id_time or now - old_time < orphan_age_s:
                 continue
         _remove_verified(
             client, remote_prefix, name,
@@ -463,12 +478,17 @@ def sync_databases(
     )).rstrip("/")
     if not prefix:
         raise DatabaseSyncError("remote prefix must not be empty")
-    snapshot_id = snapshot_id or (
+    snapshot_id = (
         "dbsync-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         + "-" + uuid.uuid4().hex[:8]
-    )
-    if not _SNAPSHOT_RE.fullmatch(snapshot_id):
+    ) if snapshot_id is None else snapshot_id
+    if not isinstance(snapshot_id, str) or not _SNAPSHOT_RE.fullmatch(snapshot_id):
         raise DatabaseSyncError("invalid snapshot id")
+    if _parse_snapshot_stamp(snapshot_id) is None:
+        raise DatabaseSyncError(
+            f"invalid snapshot id {snapshot_id!r}: embedded timestamp is not a "
+            "valid UTC datetime"
+        )
     if verify_timeout_s <= 0:
         raise DatabaseSyncError("verify_timeout_s must be positive")
 

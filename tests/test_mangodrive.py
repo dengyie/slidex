@@ -12,11 +12,9 @@ True**——否则本地证据会被误删。
 """
 
 import json
-from pathlib import Path
 
 import pytest
 
-import slidex._mangodrive as md_mod
 from slidex._mangodrive import MangoDriveClient
 
 
@@ -49,7 +47,7 @@ def calls(monkeypatch):
         })
         if req.full_url.endswith("/api/auth/login"):
             return FakeResponse(json.dumps({"code": 200, "data": {"token": "TOK"}}).encode())
-        return FakeResponse(b"{}")
+        return FakeResponse(json.dumps({"code": 200}).encode())
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     return log
@@ -123,6 +121,121 @@ def test_login_rejected_returns_false(monkeypatch):
 def test_put_file_missing_local(calls, tmp_path):
     c = MangoDriveClient("http://host:5244", password="x")
     assert c.put_file("/a", tmp_path / "nope.bin") is False
+
+
+def _client_with_put_body(monkeypatch, body: bytes):
+    """客户端：登录正常，PUT 返回给定响应体（HTTP 200）。"""
+    def fake(req, timeout=None):
+        if req.full_url.endswith("/api/auth/login"):
+            return FakeResponse(json.dumps({"code": 200, "data": {"token": "TOK"}}).encode())
+        return FakeResponse(body)
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    return MangoDriveClient("http://host:5244", password="x")
+
+
+def test_put_rejects_http_200_with_business_error(monkeypatch):
+    """HTTP 200 但业务 code 非成功 → 必须返回 False（不能光看 HTTP 状态）。"""
+    c = _client_with_put_body(monkeypatch, json.dumps({"code": 500, "message": "storage full"}).encode())
+    assert c.put_bytes("/archive/x", b"data") is False
+
+
+def test_put_requires_explicit_success_code(monkeypatch):
+    """空/无 code 的响应体不能当成功（与 ensure_dir/remove 口径一致）。"""
+    c = _client_with_put_body(monkeypatch, b"{}")
+    assert c.put_bytes("/archive/x", b"data") is False
+    c2 = _client_with_put_body(monkeypatch, b"")
+    assert c2.put_bytes("/archive/x", b"data") is False
+
+
+def test_put_accepts_code_200_and_0(monkeypatch):
+    c = _client_with_put_body(monkeypatch, json.dumps({"code": 200}).encode())
+    assert c.put_bytes("/archive/x", b"data") is True
+    c2 = _client_with_put_body(monkeypatch, json.dumps({"code": 0}).encode())
+    assert c2.put_bytes("/archive/x", b"data") is True
+
+
+def _verified_client(monkeypatch, *, remote_size, put_body=None, remote_sha=None):
+    put_body = put_body if put_body is not None else json.dumps({"code": 200}).encode()
+
+    def fake(req, timeout=None):
+        if req.full_url.endswith("/api/auth/login"):
+            return FakeResponse(json.dumps({"code": 200, "data": {"token": "TOK"}}).encode())
+        if req.full_url.endswith("/api/fs/put"):
+            return FakeResponse(put_body)
+        if req.full_url.endswith("/api/fs/list"):
+            entry = {"name": "x.bin", "is_dir": False, "size": remote_size}
+            if remote_sha is not None:
+                entry["sha256"] = remote_sha
+            return FakeResponse(json.dumps({"code": 200, "data": {"content": [entry]}}).encode())
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    return MangoDriveClient("http://host:5244", password="x")
+
+
+def test_put_file_verified_readback_size_matches(monkeypatch, tmp_path):
+    local = tmp_path / "x.bin"
+    local.write_bytes(b"hello-data")
+    c = _verified_client(monkeypatch, remote_size=len(b"hello-data"))
+    assert c.put_file_verified("/archive/x.bin", local) is True
+
+
+def test_put_file_verified_readback_size_mismatch(monkeypatch, tmp_path):
+    local = tmp_path / "x.bin"
+    local.write_bytes(b"hello-data")
+    c = _verified_client(monkeypatch, remote_size=3)
+    assert c.put_file_verified("/archive/x.bin", local, verify_retries=1) is False
+
+
+def test_put_file_verified_business_error_not_verified(monkeypatch, tmp_path):
+    """PUT 业务码错误 → 不进入 readback，直接 False。"""
+    local = tmp_path / "x.bin"
+    local.write_bytes(b"hello-data")
+    c = _verified_client(
+        monkeypatch,
+        remote_size=len(b"hello-data"),
+        put_body=json.dumps({"code": 500}).encode(),
+    )
+    assert c.put_file_verified("/archive/x.bin", local) is False
+
+
+def test_put_file_verified_sha_mismatch(monkeypatch, tmp_path):
+    local = tmp_path / "x.bin"
+    local.write_bytes(b"hello-data")
+    c = _verified_client(
+        monkeypatch,
+        remote_size=len(b"hello-data"),
+        remote_sha="0" * 64,
+    )
+    assert c.put_file_verified("/archive/x.bin", local, verify_retries=1) is False
+
+
+def test_put_file_verified_retries_until_size_appears(monkeypatch, tmp_path):
+    """OpenList 异步提交：前两次读到旧大小，第三次一致 → 成功。"""
+    local = tmp_path / "x.bin"
+    local.write_bytes(b"hello-data")
+    calls = {"n": 0}
+
+    def fake(req, timeout=None):
+        if req.full_url.endswith("/api/auth/login"):
+            return FakeResponse(json.dumps({"code": 200, "data": {"token": "TOK"}}).encode())
+        if req.full_url.endswith("/api/fs/put"):
+            return FakeResponse(json.dumps({"code": 200}).encode())
+        if req.full_url.endswith("/api/fs/list"):
+            calls["n"] += 1
+            size = 3 if calls["n"] < 3 else len(b"hello-data")
+            return FakeResponse(json.dumps(
+                {"code": 200, "data": {"content": [{"name": "x.bin", "is_dir": False, "size": size}]}}
+            ).encode())
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    c = MangoDriveClient("http://host:5244", password="x")
+    assert c.put_file_verified(
+        "/archive/x.bin", local, verify_retries=3, verify_poll_s=0.0
+    ) is True
+    assert calls["n"] == 3
+
 
 
 def test_database_sync_remote_operations(monkeypatch):

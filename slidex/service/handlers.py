@@ -7,11 +7,13 @@ provider），返回 cookies。两者都不在这里做 HTTP，纯 handler。
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+import os
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote, unquote, urlsplit
 
 from loguru import logger
 
-from slidex._env import env_float
+from slidex._env import env_bool, env_float
 from slidex.px.models import PxPressResult, PxRequestError
 from slidex.px.solver import PxPressSolver
 
@@ -83,11 +85,12 @@ class PxPressHandler:
 
 
 def _proxy_url(proxy: Any) -> Optional[str]:
-    """服务端收到的 proxy 是对象；SliderSolver 要 URL 串。"""
+    """服务端收到的 proxy 是对象；统一成 URL 串交给 geetest 工厂再解析。"""
     if not proxy:
         return None
     if not isinstance(proxy, Mapping):
-        return str(proxy)
+        text = str(proxy).strip()
+        return text or None
     host = str(proxy.get("host") or "").strip()
     port = proxy.get("port")
     if not host:
@@ -96,16 +99,57 @@ def _proxy_url(proxy: Any) -> Optional[str]:
         port_text = str(int(port))
     except (TypeError, ValueError):
         return None
+    scheme = str(proxy.get("type") or proxy.get("scheme") or "http").strip().lower() or "http"
     login = str(proxy.get("login") or proxy.get("username") or "").strip()
     password = str(proxy.get("password") or proxy.get("pass") or "").strip()
-    auth = f"{login}:{password}@" if login else ""
-    return f"http://{auth}{host}:{port_text}"
+    auth = ""
+    if login:
+        auth = f"{quote(login, safe='')}:{quote(password, safe='')}@"
+    return f"{scheme}://{auth}{host}:{port_text}"
+
+
+def _proxy_settings(proxy_url: Optional[str]) -> Optional[Dict[str, Any]]:
+    """把代理 URL 解析成 ``SliderSolver`` 实际读取的 proxy 字典。
+
+    ``SliderSolver.__init__`` 对传入值直接 ``dict(proxy or {})``，并在
+    ``_init_browser`` 读取 ``proxy_host`` / ``proxy_port`` / ``proxy_type``。
+    传 URL 字符串会在 ``dict("http://...")`` 上抛 ValueError；认证字段沿用
+    stealth 侧的 ``proxy_user`` / ``proxy_pass`` 命名。
+    """
+    if not proxy_url:
+        return None
+    text = str(proxy_url).strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    host = parsed.hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host or port is None:
+        return None
+    scheme = (parsed.scheme or "http").strip().lower() or "http"
+    settings: Dict[str, Any] = {
+        "proxy_type": scheme,
+        "proxy_host": host,
+        "proxy_port": int(port),
+    }
+    if parsed.username:
+        settings["proxy_user"] = unquote(parsed.username)
+        settings["proxy_pass"] = unquote(parsed.password or "")
+    return settings
 
 
 def _default_geetest_solver_factory(proxy_url: Optional[str]) -> Any:
     from slidex.solver import SliderSolver
 
-    return SliderSolver(provider="geetest", proxy=proxy_url, headless=True)
+    return SliderSolver(
+        provider="geetest", proxy=_proxy_settings(proxy_url), headless=True
+    )
 
 
 async def _close_quietly(solver: Any) -> None:
@@ -117,6 +161,94 @@ async def _close_quietly(solver: Any) -> None:
         await close()
     except Exception as exc:  # pragma: no cover - 关闭竞态
         logger.debug(f"service: solver close skipped: {exc}")
+
+
+# CDP 端点白名单未配置时该 handler 直接拒绝（fail-closed），见 solve()。
+
+
+def _parse_endpoint(value: Any) -> Optional[Tuple[str, str, int, str]]:
+    """解析显式 host:port；不推断默认端口，不接受凭据或 query/fragment。"""
+    text = str(value or "").strip()
+    if not text or any(ch.isspace() for ch in text) or "\\" in text:
+        return None
+    try:
+        parsed = urlsplit(text if "://" in text else "//" + text)
+        host, port = parsed.hostname, parsed.port
+        if (not host or port is None or not 1 <= port <= 65535
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or "?" in text or "#" in text):
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme and scheme not in {"http", "https", "ws", "wss"}:
+            return None
+        return scheme, host.lower(), port, parsed.path
+    except ValueError:
+        return None
+
+
+def _cdp_endpoint_allowed(endpoint: Any, allowlist_raw: str) -> bool:
+    target = _parse_endpoint(endpoint)
+    if target is None or not target[0]:
+        return False
+    scheme, host, port, path = target
+    for entry in str(allowlist_raw or "").split(","):
+        rule = _parse_endpoint(entry)
+        if rule is None:
+            continue
+        rule_scheme, rule_host, rule_port, prefix = rule
+        if (host, port) != (rule_host, rule_port):
+            continue
+        if rule_scheme and scheme != rule_scheme:
+            continue
+        if prefix not in {"", "/"}:
+            # 路径大小写敏感；只匹配完整路径段，/browser 不放行 /browser-evil。
+            if path != prefix and not path.startswith(prefix.rstrip("/") + "/"):
+                continue
+        elif path not in {"", "/"}:
+            # 完整 ws DevTools 路径应显式登记为带 scheme 的前缀规则。
+            continue
+        return True
+    return False
+
+
+def _host_from_url(value: Any) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    raw = text if "://" in text else "//" + text
+    try:
+        host = urlsplit(raw).hostname
+    except ValueError:
+        return None
+    return host.lower() if host else None
+
+
+def _filter_cookies_by_host(cookies: Any, hosts: Sequence[str]) -> Any:
+    """成功响应按 pageUrl/attachUrlMatch 主机裁剪 Cookie（fail-closed）。
+
+    solver 常规返回 ``{name: value}`` 扁平字典——条目没有 domain 字段，无法证明
+    域的属主关系，因此开启域裁剪时一律丢弃（宁可少给，不可把别的域的 Cookie
+    当成目标站发给调用方）；只有结构里显式带 ``domain`` 且命中目标域才保留。
+    """
+    if not isinstance(cookies, (Mapping, list, tuple)):
+        return cookies
+    if not hosts:
+        return cookies.__class__()
+
+    def _keep(domain: Any) -> bool:
+        domain = str(domain or "").strip().lower().lstrip(".")
+        if not domain:
+            return False
+        return any(host == domain or host.endswith("." + domain) for host in hosts)
+
+    if isinstance(cookies, Mapping):
+        return {
+            name: value for name, value in cookies.items()
+            if _keep(value.get("domain") if isinstance(value, Mapping) else None)
+        }
+    return type(cookies)(item for item in cookies if _keep(
+        item.get("domain") if isinstance(item, Mapping) else None
+    ))
 
 
 class GeeTestV3Handler:
@@ -205,6 +337,16 @@ class SliderCdpHandler:
         ).strip()
         cookies_str = str(payload.get("cookiesStr") or payload.get("cookies_str") or "")
         caller_id = str(payload.get("callerId") or payload.get("caller_id") or "").strip()
+        # CDP 端点授权：始终 default deny。只有显式配置 SLIDEX_CDP_ALLOWED_ENDPOINTS
+        # 且命中 scheme/host/port 精确规则的 endpoint 才能被服务端连接；
+        # 未配置白名单时直接拒绝，避免任意 API key 持有者把服务端当代理
+        # 连内网 host:port（SSRF 敞口）。
+        allowlist_raw = os.environ.get("SLIDEX_CDP_ALLOWED_ENDPOINTS", "").strip()
+        if not allowlist_raw or not _cdp_endpoint_allowed(cdp_endpoint, allowlist_raw):
+            raise HandlerFailure.bad_request(
+                "cdpEndpoint not allowed: configure SLIDEX_CDP_ALLOWED_ENDPOINTS "
+                "as a comma-separated host:port (or scheme://host:port[/path]) allowlist"
+            )
         if not attach_match and not page_url:
             raise HandlerFailure.bad_request(
                 "slider_cdp needs attachUrlMatch (attach to existing tab) or pageUrl (navigate a new tab)"
@@ -217,11 +359,16 @@ class SliderCdpHandler:
             )
 
         solver: Any = None
+        outcome: Optional[str] = None
         try:
             solver = self._make_solver(caller_id or "zai-cdp", cookies_str)
             success, cookies = await solver.solve_on_existing_page(
                 cdp_endpoint, page_url, attach_url_match=attach_match
             )
+            # 0.16.15：成功出口的归因（provider_pass / legacy_pass /
+            # voucher_harvest / manual_pass_wait / jar_landed）。在 finally
+            # 关 solver **之前**取，别等对象被清理后再去问它。
+            outcome = getattr(solver, "_success_outcome", None)
         except Exception as exc:
             logger.warning(f"service: slider_cdp solve error: {exc}")
             raise HandlerFailure(
@@ -242,4 +389,17 @@ class SliderCdpHandler:
                 retryable=True,
                 code=codes.SOLVE_FAILED,
             )
-        return {"result": "success", "cookies": cookies or {}}
+        # 可选收紧：只回传与 pageUrl/attachUrlMatch 主机相关的 Cookie（默认关闭，
+        # 保持既有调用方拿到全量 cookie jar 的语义）。
+        if env_bool("SLIDEX_CDP_COOKIE_HOST_SCOPE", False):
+            hosts = tuple(
+                host for host in (
+                    _host_from_url(page_url), _host_from_url(attach_match)
+                )
+                if host
+            )
+            cookies = _filter_cookies_by_host(cookies, hosts)
+        # 只增不改：原有 result/cookies 两个字段的语义一字未动，新增 outcome
+        # 让调用方能区分「凭什么判过」（哪个成功出口），排障时不必再翻服务端日志。
+        return {"result": "success", "cookies": cookies or {},
+                "outcome": outcome or "unknown"}

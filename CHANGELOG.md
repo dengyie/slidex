@@ -1,5 +1,182 @@
 # Changelog
 
+## [0.16.17] - 2026-12-06
+
+全面深查后的四域修复：判据残余误判（关窗假通过 / 白烧预算）、服务面安全闸缺省、
+持久化链路的「HTTP 200 即成功」与锁语义、部署与 HA 资产的主机漂移和凭据泄漏。
+
+### Fixed
+
+- **判据：点 X / Esc 关掉挑战但 SDK 未改文案 → 误判通过（`closed_without_pass`）**。
+  页面 JS 里挂了捕获阶段的 click/keydown watcher（`#aliyunCaptcha-btn-close` /
+  `.aliyunCaptcha-close` / nc `.nc-container` 内 close 元素 / Escape），命中即置
+  `__slidexChallengeCloseClicked`，页面态快照多返回 `close_clicked`。判据新增
+  `FAIL_REASON_CLOSED`：**关窗且无成功文案一律判失败**，只在 `passed`（成功文案）
+  之前让位——「浮窗收起 + 页面无挑战文案」不再等于通过。
+- **`provider_selected` 不再能独立判通过**：原先 provider 选中即可在无挑战证据时
+  判过，与三段组合判据口径不一致；现在只作为「是否见过挑战」的辅助输入。
+- **无挑战页面白烧人工等待预算**：新增 fail-fast —— 连续
+  `SLIDEX_NO_CHALLENGE_MIN_POLLS`（默认 3）次轮询都取不到任何验证码痕迹
+  （`page_has_no_captcha_evidence()`：DOM 钩子与 SDK 全局**都显式缺席**）且
+  已过 `SLIDEX_NO_CHALLENGE_GRACE_S`（默认 8s）→ 立即中止，归因
+  `no_challenge_present`。0.16.14 实测这类页面诚实失败要 145.9s，调用方
+  `SOLVE_TIMEOUT_S=180` 因此没有余量去试备站。痕迹缺失判定放在「挑战 UI 可见」
+  短路**之前**，否则浮窗收起时反而看不到痕迹。
+- **遥测写入拿到不到文件锁时仍写旧 inode**：`file_lock` 超时返回 `acquired=False`，
+  原先调用方不检查，继续 `open("a")` 写入**即将被原子替换的旧文件**，记录随替换丢失。
+  现整条丢弃并**每进程限流告警一次**（多轮求解不刷爆日志）。
+- **`_record_event` 录制事件无上限**（远程控制会话长时间录制可无限吃内存）：新增
+  `SLIDEX_REMOTE_MAX_EVENTS_PER_SESSION`（默认 50000），超限丢弃并按会话告警一次；
+  `close_session` 一并清掉告警标记。
+- **token 比较对非 ASCII 输入抛 `TypeError` → 500/未处理异常**：`verify_session_token`
+  先校验双方都是 ASCII `str`，坏输入只返回 `False`（上层落 403 / WS 1008）。
+- **并发 WS 重连竞态误摘新连接**：`api.py` 断连清理改为「仅当注册项**仍是本连接**」
+  才删除——控制页重连时后到连接会覆盖前者，盲删会把新连接一起摘掉。
+- **MangoDrive 只凭 HTTP 200 判成功**：OpenList 的 PUT 是异步落盘，200 只代表请求体
+  收完。新增业务码校验（`code in (200, 0)` 且响应为合法 JSON dict）与
+  `put_bytes_verified` / `put_file_verified`（上传后回读远端 size 校验）；
+  `list_dir` 同样要求业务码并带 `refresh=True` 强制刷新。
+- **保留策略清理存在丢事件窗口**：`cleanup_events` 拆成三段——① 加锁读快照 →
+  ② **解锁**做校验上传 → ③ 重新加锁、重读、按 `Counter` **精确删除已上传的那几行**。
+  期间新追加的同名行不会被误删；远端归档文件名带内容 sha
+  （`events/<day>-<sha256>.jsonl`），重复上传可去重、内容不同不会互相覆盖。
+- 训练数据孤儿清理改为 `rglob("*")` 覆盖嵌套文件、拒绝符号链接/特殊文件、
+  **全部文件校验上传成功才删目录**（失败保留整目录），删除只用「确认过的文件 +
+  `rmdir`」，不再 `shutil.rmtree`。
+- **DB 快照 ID 只做正则不校验时间语义**：`dbsync-<stamp>Z` 的 `<stamp>` 现在必须能
+  解析成真实 UTC 时间，否则 `sync_databases` 拒绝上传/清理，退役判定也直接跳过
+  （避免拿假的「当前时间」当基准把在用快照当孤儿退掉）。
+
+### Security
+
+- **CDP 端点白名单 fail-closed**：`slider_cdp` 的 `cdpEndpoint` 只有命中
+  `SLIDEX_CDP_ALLOWED_ENDPOINTS`（逗号分隔 `host:port` / `scheme://host:port[/path]`）
+  才放行，**未配置白名单即拒绝全部**——堵 SSRF（任意 API key 持有者让服务端连内网
+  任意 host:port）。路径只按完整段匹配（`/browser` 不放行 `/browser-evil`），
+  拒绝凭据、query、fragment。
+- **开放模式 fail-closed**：未配置任何 key 且未显式 `SLIDEX_ALLOW_OPEN=1` 时服务
+  **拒绝启动**；非 ASCII 配置 key 直接丢弃（`compare_digest` 对非 ASCII 抛错），
+  非 ASCII token 判 401 而非 500。
+- **请求体上限**：`SLIDEX_MAX_BODY_BYTES`（默认 1MB），同时按 `Content-Length` 与
+  流式累计字节双重拦截，超限回 413。
+- **每 key 非 PX 并发闸**：`SLIDEX_MAX_CONCURRENT_PER_KEY`（默认 4），超限立即回
+  503 `code=1004` 让调用方换实例，不在服务端排队。闸在 `TaskStore.create` 的
+  `admit` 回调里、**确认要新建任务之后**才占用——busy 时不建任务、不占许可。
+- **taskId 跨属主冲突**：显式 409 + `code=INVALID_REQUEST`，不再被幂等分支静默复用。
+- **成功响应只增不改**：`slider_cdp` 成功 payload 增 `outcome`
+  （`provider_pass` / `legacy_pass` / `voucher_harvest` / `manual_pass_wait` /
+  `jar_landed` / `remote_pass`），供调用方与排障区分「凭什么判过」。远程人工兜底
+  也是成功出口，现同样标记 `remote_pass`（原先记 `unknown`）。
+- **Cookie 域裁剪**：`SLIDEX_CDP_COOKIE_HOST_SCOPE=1` 时按 `pageUrl` /
+  `attachUrlMatch` 主机裁剪结果；扁平字典条目没有 domain 元数据、无法证明域属主，
+  **一律丢弃**（宁可少给，不把别的域的 Cookie 当目标站发出）。
+- **geetest 代理透传修正**：`SliderSolver.__init__` 对 proxy 直接 `dict(proxy or {})`，
+  以前传 URL 串会在 `dict("http://...")` 上抛 `ValueError`。现 `_proxy_settings()`
+  把 URL 解析成 `proxy_type/proxy_host/proxy_port`（含 `proxy_user/proxy_pass`），
+  scheme 与 URL-quoted 认证均支持。
+- **部署/归档脚本凭据不再进 argv**：`upload-chunked.py` 改 `curl --config -` 从 stdin
+  传 token；`restore-archive.sh` / `resume-archives.sh` 的登录密码与 token 只在
+  Python 内读、经环境或 stdin 传递（`ps` 对同机所有用户可见）。
+
+### Changed
+
+- **fail 响应带 `code`**：v2 任务 fail envelope 补上数值 `code`（如求解超时
+  `1002`、busy `1004`），调用方可直接分支而不必解析文案。
+- **`file_lock` 语义写死为「yield bool acquired」**：超时不抛异常、绝不 unlink 锁文件、
+  锁由内核在 fd 关闭/进程退出时释放；三个调用点（solver 遥测、retention、db-sync）
+  全部显式检查 `acquired`。
+
+### Deploy / HA
+
+- **`slidex-captcha.service` 单元模板化**：`--host @SLIDEX_BIND_HOST@` 占位，不再写死
+  已退役的 gz-cvm `10.144.144.8`；`deploy.sh` **[2.5/6]** 幂等渲染安装（先备份）。
+- **健康门禁硬失败**：`deploy.sh` **[5/6]** `curl -fsS --noproxy '*'` 必须返回且含
+  `"ok":true`，否则当场 `exit 1`（旧版只打印）。
+- **产物保留 timer 入门禁**：`SLIDEX_SKIP_DB_SYNC=1`（热备）时**显式
+  `systemctl disable --now`** 停掉 database-sync + retention 两个 timer（两台机往同一
+  MangoDrive 前缀写会互相覆盖）；非热备分支装上 retention timer。
+- **HA 探针入仓 + SELF_IP fail-closed**：`deploy/ha/health_probe.sh` 不再把 SELF_IP
+  回退到写死的主站 `.9`（主备同装同一份脚本，硬回退会让备机探错地址）；取不到本机
+  10.144.144.0/24 地址就告警并跳过（`SLIDEX_SELF_IP` 可覆盖）。各探测点一律
+  `curl -fsS` + IPv4 正则；`ha-probe.service` 补 `TimeoutStartSec=120`（slidex 8s +
+  浏览器 60s + nace 30s 的最坏预算）。
+- **备站默认改 tencent-lh**：`sync_standby.sh` 默认 `mesh-tencent` / `10.144.144.1`
+  （mango2 的 EasyTier 于 2026-11-27 被封、mesh 通道永久消失），并加备机可达性预检；
+  `--check` 增版本/env/check/探针/浏览器/`/health` 实测，任一不过即失败。
+- **wheel 可复现**：`deploy.sh` / `sync_standby.sh` 统一 `SOURCE_DATE_EPOCH` 同 seed，
+  装完再比 `slidex/solver.py` 的 sha256——复用 `dist/` 旧轮子会让备机「版本号相同、
+  代码不同」（应急可 `SLIDEX_REUSE_WHEEL=1`）。
+- `post-unfreeze-check.sh` 用方括号技巧 `pkill -f "[u]pload-chunked[.]py"`，避免模式
+  文本自匹配调用它的 shell 导致接力永不触发。
+- `deploy/README.md` 更新 HA 拓扑、安全闸与归档纪律；`slidex-captcha.env.example`
+  补 `SLIDEX_CDP_ALLOWED_ENDPOINTS` / `SLIDEX_ALLOW_OPEN` / `SLIDEX_MAX_BODY_BYTES` /
+  `SLIDEX_MAX_CONCURRENT_PER_KEY` / `SLIDEX_REMOTE_MAX_EVENTS_PER_SESSION` /
+  `SLIDEX_CDP_COOKIE_HOST_SCOPE` 说明。
+
+### Verified
+
+- `pytest tests/ -q -o addopts=`：**1576 passed, 20 skipped**。
+- `ruff check --select F,E9`（全部改动文件）：**0 findings**（仓内既有风格债不在本轮范围）。
+- 全部改动 `.py` 过 `py_compile`；`deploy/*.sh` + `deploy/ha/*.sh` 过 `bash -n`。
+- `restore-archive.sh` 用假 OpenList 服务三重实跑：sha 正确→解包成功；manifest 缺
+  sha→拒绝；sha 不符→拒绝（且不产出半成品文件）。
+
+## [0.16.16] - 2026-12-06
+
+0.16.15 判据收口后的残余误判面：失败文案未纳入判据、经典 AWSC 全局未纳入 SDK 探测。
+
+### Fixed
+- **失败态文案未纳入判据 → 可误判通过**：`CHALLENGE_TEXT_MARKERS` 原先只收「挑战中 /
+  过期」文案，缺 provider `_FAIL_PAT` 的失败态串。拖拽失败后 SDK 若把浮窗收起、
+  页面上只留「验证失败」，判据会看到「UI 收起 + 无挑战文案」→ 误判通过。
+  现补**精确**失败态标记 `验证失败` / `verification failed`（不收裸「失败」——
+  页面-wide 扫描会被「领取失败」一类无关文案污染，永远判不过）。
+- **经典 AWSC nc.js 页面可能被 fail-fast 误杀**：`sdk_loaded` 原先只探测
+  `window.AliyunCaptcha` / `initAliyunCaptcha` / `initGeeTest` / `initNoCaptcha`，
+  漏了 AWSC nc.js 的 `window.nc` / `window.AWSC`。该族页面「SDK 已引入、挑战还没弹」
+  时 DOM 痕迹与 SDK 全局同时缺席 → fail-fast 提前放弃真在解的挑战。现补齐。
+
+### Changed
+- 判据模块类型标注改用 PEP 604/585 (`dict ... | None` / `tuple[bool, str]`),
+  与 `from __future__ import annotations` 口径一致，`ruff` 新文件零告警。
+
+## [0.16.15] - 2026-12-05
+
+挑战判据抽成唯一真源（`slidex/challenge.py`）+ 无挑战 fail-fast + 成功出口归因随响应返回。
+
+### Added
+- **`slidex/challenge.py`：挑战判据唯一真源**。判据原先内联在 `SliderSolver._fallback_or_fail`
+  里，与 asyncio/浏览器生命周期耦合，只能靠端到端弹窗夹具覆盖；改一处无法证明没改坏另一处。
+  现把文案标记、UI 选择器、页面态 JS 快照与**三段组合判据**整体搬进该模块：
+  - `judge_jigsaw_pass(state, *, seen_challenge, provider_selected) -> (bool, str)`——
+    三段组合判据（① 有挑战证据 ② 页面无验证文案 ③ 挑战 UI 已收起或已改成成功文案）
+    的**唯一实现**，返回 `(是否通过, 原因码)`，原因码是稳定契约。
+  - `CHALLENGE_TEXT_MARKERS` / `CHALLENGE_SUCCESS_MARKERS` / `CHALLENGE_UI_SELECTORS` /
+    `CHALLENGE_STATE_JS` / `challenge_state_js()`——原样搬入，判据口径一字未动。
+  - `page_has_captcha_hooks()` / `page_has_no_captcha_evidence()`——验证码痕迹判据。
+  - 模块不 import 任何浏览器/异步运行时（纯 `json` + `typing`），可直接单测。
+- **`SLIDEX_NO_CHALLENGE_MIN_POLLS`（默认 3）/ `SLIDEX_NO_CHALLENGE_GRACE_S`（默认 8s）**：
+  fail-fast 门槛，可由 env 覆盖（排障/演练要能调）。
+- **service 成功响应新增 `outcome` 字段**（`slider_cdp`）：取值
+  `provider_pass` / `legacy_pass` / `voucher_harvest` / `manual_pass_wait` / `jar_landed` /
+  `unknown`。**只增不改**——原 `result` / `cookies` 两字段语义一字未动；调用方与排障
+  能直接看出「凭什么判过」，不必再翻服务端日志。
+
+### Fixed
+- **页面没有验证码时白烧人工等待预算**（0.16.14 实测 145.9s 诚实失败）：页面**彻底没有**
+  验证码痕迹（DOM 痕迹与 SDK 全局都缺席）、从未见过挑战、provider 也未选中时，
+  人工等待分支不再烧满预算才失败——连续 ≥3 次轮询且已过宽限期即提前放弃，
+  归因 `no_challenge_present`。调用方 `SOLVE_TIMEOUT_S=180` 因此有余量去试备站。
+  - 两个信号**强度不同、不可混用**：`hooks_present`（DOM 里 SDK 渲染过验证码组件）与
+    `sdk_loaded`（SDK 只是被引入，挑战仍可能随时弹出）。只有两者**同时**缺席才敢判
+    「这页没有验证码」——只看 DOM 痕迹会误杀「SDK 在、挑战还没弹」的页面。
+  - 两个键**必须显式存在**才算数：缺键的页面态（非本模块产出）不作「没有验证码」的
+    断言，避免 fail-fast 误杀真在解的挑战。
+
+### Changed
+- `slidex/solver.py` 改为引用 `slidex/challenge.py`（保留 `_CHALLENGE_STATE_JS` 与
+  `_challenge_state_js()` 两个历史入口，既有调用与测试照旧可用）。
+
 ## [0.16.14] - 2026-12-05
 
 拼图通过判据三处缺陷：假成功（空壳 success）、固定定位浮窗漏判、provider 未识别时白烧 legacy 仪式。

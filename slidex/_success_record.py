@@ -5,8 +5,9 @@
 × 什么执行环境（CDP 真机 / 容器、backend、channel、出口代理）× 什么轨迹来源
 能通过当时的风控——成功样本是后续失败对照与风控策略变化检测的基线数据。
 
-成功出口（solver 五处 return True 前标记 ``_success_outcome``）：
-provider_pass / legacy_pass / voucher_harvest / manual_pass_wait / jar_landed。
+成功出口（solver 每个 return True 前标记 ``_success_outcome``）：
+provider_pass / legacy_pass / voucher_harvest / manual_pass_wait / jar_landed /
+remote_pass（远程人工兜底）。
 求解入口在成功返回前统一组装 success_record：
 
 - 指纹在**成功时**于活页面补采一次（只读 evaluate，页面已通过、无检测风险；

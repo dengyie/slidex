@@ -8,12 +8,21 @@ Type=simple
 WorkingDirectory=/opt/slidex-captcha
 EnvironmentFile=/etc/slidex-captcha.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/slidex-captcha/.venv/bin/uvicorn slidex.service.app:app --host 10.144.144.8 --port 8077 --workers 1 --log-level info
+# 绑定地址是本机在 EasyTier mesh 内的地址，**每台机器不同**（主 huawei .9 /
+# 备 tencent-lh .1）。此文件是**模板**：@SLIDEX_BIND_HOST@ 由 deploy.sh /
+# sync_standby.sh 按目标机 MESH_IP 渲染后安装（见 deploy/README.md）。
+# 故意不用 `${SLIDEX_BIND_HOST}`：systemd 会把未设置的 ${VAR} 展开成空串，
+# 那样 --host 会变成空值（可能绑到 0.0.0.0，静默暴露）；`@…@` 不被 systemd
+# 解析，未渲染的单元会带着字面量启动失败——响亮而不是静默。
+ExecStart=/opt/slidex-captcha/.venv/bin/uvicorn slidex.service.app:app --host @SLIDEX_BIND_HOST@ --port 8077 --workers 1 --log-level info
 Restart=on-failure
 RestartSec=3
-# 与 co-located 服务（balatro/openpet/decidex）共享 1.9G 内存：
-# 超限时只杀本 cgroup，不波及邻居
+# 与 co-located 服务共享内存：超限时只杀本 cgroup，不波及邻居。
+# 主 huawei：QQ/ip-pool/decidex/docker 共享 2G；备 tencent-lh：4C/3.9G。
+# 改配置先看整机水位（见 README「运维注意」）。
 MemoryMax=1200M
+# cgroup OOM 时杀光含 chrome 孤儿的全部进程，避免半死状态继续占内存。
+OOMPolicy=kill
 
 [Install]
 WantedBy=multi-user.target

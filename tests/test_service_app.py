@@ -5,6 +5,7 @@
 captcha.run 兼容的 ``/v2/tasks`` 三段状态、以及 401/422/429 的 HTTP 语义。
 """
 
+import asyncio
 import os
 import time
 
@@ -12,6 +13,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from slidex.px.models import PxPressResult
+
+# service.app 在 import 时构造 ASGI app；测试收集阶段显式配置测试 key，
+# 避免 fail-closed 被误当成测试环境的开放模式许可。
+os.environ.setdefault("SLIDEX_CAPTCHA_KEYS", "test-import-only-key")
 from slidex.service.app import create_app
 
 _PASS_TOKENS = {
@@ -99,6 +104,7 @@ def test_bearer_and_api_key_both_work():
 def test_open_mode_when_no_keys(monkeypatch):
     monkeypatch.delenv("SLIDEX_CAPTCHA_KEYS", raising=False)
     monkeypatch.delenv("CAPTCHA_RUN_KEY", raising=False)
+    monkeypatch.setenv("SLIDEX_ALLOW_OPEN", "1")
     client = _client(keys=None)
     response = client.post("/v1/solve", json=_PX_BODY)
     assert response.status_code == 200
@@ -395,12 +401,15 @@ class _FakeCdpSolver:
 
 _CDP_BODY = {
     "type": "slider_cdp",
-    "cdpEndpoint": "ws://10.144.144.100:19222/devtools/browser/x",
+    "cdpEndpoint": "ws://10.144.144.100:19222",
     "attachUrlMatch": "chat.z.ai",
 }
 
 
-def _cdp_client(fake):
+def _cdp_client(fake, *, allowlist: str = "10.144.144.100:19222"):
+    # 测试默认给一把合法白名单（stub handler 不连真浏览器）；allowlist 参数覆盖
+    # 时为该用例单独配置。共享 3 个 CDP 测试都默认可用同一把。
+    os.environ["SLIDEX_CDP_ALLOWED_ENDPOINTS"] = allowlist
     return _client(slider_cdp_factory=lambda: fake)
 
 
@@ -417,12 +426,12 @@ def test_slider_cdp_success_envelope():
 
 def test_slider_cdp_navigation_mode_passes_page_url():
     fake = _FakeCdpSolver()
-    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://x", "pageUrl": "https://chat.z.ai/"}
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://10.144.144.100:19222", "pageUrl": "https://chat.z.ai/"}
     body = _cdp_client(fake).post(
         "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
     ).json()
     assert body["code"] == 0
-    assert fake.calls == [("ws://x", "https://chat.z.ai/", "")]
+    assert fake.calls == [("ws://10.144.144.100:19222", "https://chat.z.ai/", "")]
 
 
 def test_slider_cdp_missing_endpoint_is_422():
@@ -436,7 +445,7 @@ def test_slider_cdp_missing_endpoint_is_422():
 
 def test_slider_cdp_without_target_is_422():
     response = _cdp_client(_FakeCdpSolver()).post(
-        "/v1/solve", json={"type": "slider_cdp", "cdpEndpoint": "ws://x"},
+        "/v1/solve", json={"type": "slider_cdp", "cdpEndpoint": "ws://10.144.144.100:19222"},
         headers={"Authorization": "Bearer secret"},
     )
     assert response.status_code == 422
@@ -474,7 +483,7 @@ def test_slider_cdp_cookies_str_rejected_with_attach_match():
 def test_slider_cdp_cookies_str_ok_with_page_url():
     """导航模式（新开标签）注入 cookie 是合法路径。"""
     fake = _FakeCdpSolver()
-    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://x",
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://10.144.144.100:19222",
                "pageUrl": "https://chat.z.ai/", "cookiesStr": "unb=123"}
     body = _cdp_client(fake).post(
         "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
@@ -1031,7 +1040,6 @@ def test_v2_task_owner_isolation_between_keys():
     变异验证：把 get_task 里的 get_owned 换回无条件 get 后本测试失败
     （B 拿到 A 的任务结果）。开放模式（无 key 配置）不受影响。
     """
-    import hashlib
 
     class _BlockingSolver:
         def __init__(self):
@@ -1071,9 +1079,11 @@ def test_v2_task_owner_isolation_between_keys():
     assert noauth.status_code == 401
 
 
-def test_v2_task_open_mode_has_no_owner():
-    """开放模式（无 key）下创建的任务任何请求都可查——过渡期不误伤。"""
+def test_v2_task_open_mode_has_no_owner(monkeypatch):
+    """开放模式（无 key + 显式 ALLOW_OPEN）下任务任何请求都可查——过渡期不误伤。"""
     from fastapi.testclient import TestClient as _TC
+
+    monkeypatch.setenv("SLIDEX_ALLOW_OPEN", "1")
 
     class _FastSolver:
         async def solve(self, request):
@@ -1087,3 +1097,306 @@ def test_v2_task_open_mode_has_no_owner():
     task_id = created.json()["taskId"]
     got = client.get(f"/v2/tasks/{task_id}")  # 无 header
     assert got.status_code == 200
+
+
+# ══════════════ 安全硬化回归（0.16.16） ══════════════
+
+
+def test_no_keys_without_allow_open_fails_closed(monkeypatch):
+    monkeypatch.delenv("SLIDEX_CAPTCHA_KEYS", raising=False)
+    monkeypatch.delenv("CAPTCHA_RUN_KEY", raising=False)
+    monkeypatch.delenv("SLIDEX_ALLOW_OPEN", raising=False)
+    with pytest.raises(RuntimeError, match="SLIDEX_ALLOW_OPEN"):
+        create_app(keys=None, solver=_FakePxSolver())
+
+
+def test_non_ascii_only_key_fails_closed(monkeypatch):
+    """非 ASCII key 不做 compare_digest（会 TypeError）；全部无效 = 无 key。"""
+    monkeypatch.delenv("SLIDEX_ALLOW_OPEN", raising=False)
+    with pytest.raises(RuntimeError):
+        create_app(keys=["bäd-key"], solver=_FakePxSolver())
+
+
+def test_non_ascii_key_ignored_but_ascii_key_still_works():
+    client = _client(keys=("bäd-key", "secret"))
+    ok = client.post("/v1/solve", json=_PX_BODY, headers={"Authorization": "Bearer secret"})
+    assert ok.status_code == 200
+    # 非 ASCII token 走 401，不把 TypeError 变成 500。httpx2 不允许 str 头含非
+    # ASCII（客户端侧就 UnicodeEncodeError），所以用等价的 Request 对象直接打
+    # 鉴权层——服务端必须把坏凭据判为 401 而非 500。
+    from starlette.requests import Request
+    from slidex.service.app import _Auth
+
+    auth = _Auth(("bäd-key", "secret"))
+    bad = Request({"type": "http", "method": "GET", "path": "/", "headers": [
+        (b"authorization", "Bearer bäd".encode("latin-1")),
+    ]})
+    with pytest.raises(Exception) as exc:
+        auth.check(bad)
+    assert getattr(exc.value, "status_code", None) == 401
+
+
+def test_numeric_ascii_token_is_401_not_500():
+    client = _client()
+    response = client.post("/v1/solve", json=_PX_BODY, headers={"Authorization": "Bearer 123"})
+    assert response.status_code == 401
+
+
+def test_geetest_default_factory_builds_real_slider_solver():
+    """真实构造 SliderSolver，断言 proxy 结构（构造不启动浏览器）。"""
+    from slidex.service.handlers import _default_geetest_solver_factory
+
+    solver = _default_geetest_solver_factory("socks5://u:p@1.2.3.4:8000")
+    assert solver.proxy == {
+        "proxy_type": "socks5",
+        "proxy_host": "1.2.3.4",
+        "proxy_port": 8000,
+        "proxy_user": "u",
+        "proxy_pass": "p",
+    }
+    assert _default_geetest_solver_factory(None).proxy == {}
+
+
+def test_slider_cdp_denied_when_allowlist_unset(monkeypatch):
+    """未配置白名单 = fail-closed：slider_cdp 直接 422，不连任意 endpoint。"""
+    monkeypatch.delenv("SLIDEX_CDP_ALLOWED_ENDPOINTS", raising=False)
+    response = _client(slider_cdp_factory=lambda: _FakeCdpSolver()).post(
+        "/v1/solve", json=_CDP_BODY, headers={"Authorization": "Bearer secret"}
+    )
+    assert response.status_code == 422
+    assert "SLIDEX_CDP_ALLOWED_ENDPOINTS" in response.json()["msg"]
+
+
+def test_slider_cdp_allowlist_allows_exact_host_port(monkeypatch):
+    monkeypatch.setenv("SLIDEX_CDP_ALLOWED_ENDPOINTS", "10.144.144.100:19222")
+    body = _cdp_client(_FakeCdpSolver()).post(
+        "/v1/solve", json=_CDP_BODY, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 0
+    assert body["data"]["result"] == "success"
+
+
+def test_slider_cdp_allowlist_denies_other_port(monkeypatch):
+    monkeypatch.setenv("SLIDEX_CDP_ALLOWED_ENDPOINTS", "10.144.144.100:19222")
+    payload = dict(_CDP_BODY, cdpEndpoint="ws://10.144.144.100:19223")
+    response = _client(slider_cdp_factory=lambda: _FakeCdpSolver()).post(
+        "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
+    )
+    assert response.status_code == 422
+
+
+def test_slider_cdp_allowlist_rejects_userinfo_and_query(monkeypatch):
+    monkeypatch.setenv("SLIDEX_CDP_ALLOWED_ENDPOINTS", "10.0.0.1:9222")
+    for endpoint in (
+        "ws://user:pass@10.0.0.1:9222",
+        "ws://10.0.0.1:9222?x=1",
+        "ws://10.0.0.1:9222#frag",
+        "ws://10.0.0.1",
+    ):
+        response = _client(slider_cdp_factory=lambda: _FakeCdpSolver()).post(
+            "/v1/solve",
+            json={"type": "slider_cdp", "cdpEndpoint": endpoint,
+                  "attachUrlMatch": "chat.z.ai"},
+            headers={"Authorization": "Bearer secret"},
+        )
+        assert response.status_code == 422, endpoint
+
+
+def test_slider_cdp_allowlist_path_prefix(monkeypatch):
+    monkeypatch.setenv(
+        "SLIDEX_CDP_ALLOWED_ENDPOINTS", "ws://10.0.0.1:9222/devtools/browser/"
+    )
+    ok = dict(_CDP_BODY, cdpEndpoint="ws://10.0.0.1:9222/devtools/browser/x")
+    assert _client(slider_cdp_factory=lambda: _FakeCdpSolver()).post(
+        "/v1/solve", json=ok, headers={"Authorization": "Bearer secret"}
+    ).json()["code"] == 0
+    evil = dict(ok, cdpEndpoint="ws://10.0.0.1:9222/devtools/browser-evil")
+    assert _client(slider_cdp_factory=lambda: _FakeCdpSolver()).post(
+        "/v1/solve", json=evil, headers={"Authorization": "Bearer secret"}
+    ).status_code == 422
+
+
+def test_slider_cdp_cookie_scope_default_keeps_full_jar(monkeypatch):
+    monkeypatch.delenv("SLIDEX_CDP_COOKIE_HOST_SCOPE", raising=False)
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://10.144.144.100:19222",
+               "pageUrl": "https://chat.z.ai/"}
+    body = _cdp_client(_FakeCdpSolver(cookies={"x5sec": "ok"})).post(
+        "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["data"]["cookies"] == {"x5sec": "ok"}
+
+
+def test_slider_cdp_cookie_scope_drops_undomained_flat_cookies(monkeypatch):
+    """开启域裁剪后，无 domain 的扁平字典无法证明属主 → 返回空（fail-closed）。"""
+    monkeypatch.setenv("SLIDEX_CDP_COOKIE_HOST_SCOPE", "1")
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://10.144.144.100:19222",
+               "pageUrl": "https://chat.z.ai/"}
+    body = _cdp_client(_FakeCdpSolver(cookies={"x5sec": "ok"})).post(
+        "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["data"]["cookies"] == {}
+
+
+def test_slider_cdp_cookie_scope_filters_by_domain(monkeypatch):
+    monkeypatch.setenv("SLIDEX_CDP_COOKIE_HOST_SCOPE", "1")
+    cookies = {
+        "keep": {"value": "1", "domain": ".chat.z.ai"},
+        "drop": {"value": "2", "domain": ".evil.example"},
+        "nodomain": {"value": "3"},
+    }
+    payload = {"type": "slider_cdp", "cdpEndpoint": "ws://10.144.144.100:19222",
+               "pageUrl": "https://chat.z.ai/"}
+    body = _cdp_client(_FakeCdpSolver(cookies=cookies)).post(
+        "/v1/solve", json=payload, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["data"]["cookies"] == {"keep": {"value": "1", "domain": ".chat.z.ai"}}
+
+
+def test_body_over_limit_is_413(monkeypatch):
+    monkeypatch.setenv("SLIDEX_MAX_BODY_BYTES", "120")
+    big = dict(_PX_BODY, pad="x" * 400)
+    response = _client().post(
+        "/v1/solve", json=big, headers={"Authorization": "Bearer secret"}
+    )
+    assert response.status_code == 413
+    assert response.json()["data"]["kind"] == "payload_too_large"
+    assert "SLIDEX_MAX_BODY_BYTES" in response.json()["msg"]
+
+
+def test_body_small_ok_with_limit(monkeypatch):
+    # _PX_BODY 序列化约 160 字节；上限设为 1024 才是「小请求」用例（120 会
+    # 触发真实的 413，属于 test_body_over_limit_is_413 的语义）。
+    monkeypatch.setenv("SLIDEX_MAX_BODY_BYTES", "1024")
+    response = _client().post(
+        "/v1/solve", json=_PX_BODY, headers={"Authorization": "Bearer secret"}
+    )
+    assert response.status_code == 200
+
+
+async def test_read_json_aborts_when_streamed_body_exceeds_limit(monkeypatch):
+    from slidex.service.app import _read_json
+
+    monkeypatch.setenv("SLIDEX_MAX_BODY_BYTES", "10")
+
+    class _Req:
+        headers = {}  # 无 Content-Length，走流式累计
+
+        async def stream(self):
+            for _ in range(100):
+                yield b"0123456789"
+
+    with pytest.raises(Exception) as exc:
+        await _read_json(_Req())
+    assert getattr(exc.value, "status_code", None) == 413
+
+
+def test_v2_per_key_concurrency_rejects_second_busy(monkeypatch):
+    monkeypatch.setenv("SLIDEX_CDP_ALLOWED_ENDPOINTS", "10.144.144.100:19222")
+    monkeypatch.setenv("SLIDEX_MAX_CONCURRENT_PER_KEY", "1")
+
+    class _BlockingCdp:
+        async def solve_on_existing_page(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    app = create_app(
+        keys=["secret"], solver=_FakePxSolver(),
+        slider_cdp_solver_factory=lambda: _BlockingCdp(),
+    )
+    base = {"captchaType": "slider_cdp",
+            "cdpEndpoint": "ws://10.144.144.100:19222",
+            "pageUrl": "https://chat.z.ai/"}
+    with TestClient(app) as client:
+        first = client.post("/v2/tasks/", json=dict(base, taskId="a1"),
+                            headers={"Authorization": "Bearer secret"})
+        assert first.status_code == 200
+        second = client.post("/v2/tasks/", json=dict(base, taskId="a2"),
+                             headers={"Authorization": "Bearer secret"})
+        assert second.status_code == 503
+        assert second.json()["data"]["kind"] == "solver_busy"
+        # 幂等重复在闸满时仍返回既有任务（不被 503 遮蔽）
+        same = client.post("/v2/tasks/", json=dict(base, taskId="a1"),
+                           headers={"Authorization": "Bearer secret"})
+        assert same.status_code == 200 and same.json()["taskId"] == "a1"
+
+
+def test_v2_cross_owner_conflict_not_masked_by_busy(monkeypatch):
+    monkeypatch.setenv("SLIDEX_CDP_ALLOWED_ENDPOINTS", "10.144.144.100:19222")
+    monkeypatch.setenv("SLIDEX_MAX_CONCURRENT_PER_KEY", "1")
+
+    class _BlockingCdp:
+        async def solve_on_existing_page(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    app = create_app(
+        keys=["key-a", "key-b"], solver=_FakePxSolver(),
+        slider_cdp_solver_factory=lambda: _BlockingCdp(),
+    )
+    base = {"captchaType": "slider_cdp",
+            "cdpEndpoint": "ws://10.144.144.100:19222",
+            "pageUrl": "https://chat.z.ai/"}
+    with TestClient(app) as client:
+        assert client.post("/v2/tasks/", json=dict(base, taskId="a1"),
+                           headers={"Authorization": "Bearer key-a"}).status_code == 200
+        # key-b 先占满自己的闸
+        assert client.post("/v2/tasks/", json=dict(base, taskId="b1"),
+                           headers={"Authorization": "Bearer key-b"}).status_code == 200
+        # 再复用 a1：409 属主冲突必须先于 503 busy
+        conflict = client.post("/v2/tasks/", json=dict(base, taskId="a1"),
+                               headers={"Authorization": "Bearer key-b"})
+        assert conflict.status_code == 409
+        assert conflict.json()["data"]["kind"] == "task_id_conflict"
+
+
+def test_v2_same_owner_idempotent_is_200():
+    client = _client()
+    body = dict(_PX_BODY, captchaType="px_press", taskId="same-1")
+    first = client.post("/v2/tasks/", json=body, headers={"Authorization": "Bearer secret"})
+    second = client.post("/v2/tasks/", json=body, headers={"Authorization": "Bearer secret"})
+    assert first.status_code == 200 and second.status_code == 200
+
+
+def test_v1_timeout_maps_to_1002(monkeypatch):
+    from slidex.service import app as app_mod
+
+    class _SlowPx:
+        async def solve(self, request):
+            await asyncio.sleep(1)
+            return PxPressResult(True, tokens=dict(_PASS_TOKENS))
+
+    monkeypatch.setattr(app_mod, "_HARD_SOLVE_BUDGET_S", 0.05)
+    body = _client(_SlowPx()).post(
+        "/v1/solve", json=_PX_BODY, headers={"Authorization": "Bearer secret"}
+    ).json()
+    assert body["code"] == 1002
+    assert body["data"]["kind"] == "solve_timeout"
+
+
+def test_v2_timeout_maps_to_1002(monkeypatch):
+    from slidex.service import app as app_mod
+
+    class _SlowGeo:
+        async def solve(self, url):
+            await asyncio.sleep(1)
+            return False, {}
+
+    monkeypatch.setattr(app_mod, "_HARD_SOLVE_BUDGET_S", 0.05)
+    # 后台任务（v2 三段状态）必须跑在**持续存活**的事件循环上：TestClient 只有
+    # 作为上下文管理器时才维持 portal；裸 client 每次请求新建循环，create_task
+    # 建出来的协程在请求返回后立即被取消（状态永远停在 processing）。
+    with _client(geetest_factory=lambda _proxy: _SlowGeo()) as client:
+        created = client.post(
+            "/v2/tasks/",
+            json={"captchaType": "geetest_v3", "websiteURL": "https://x.example/",
+                  "taskId": "t-timeout"},
+            headers={"Authorization": "Bearer secret"},
+        )
+        assert created.status_code == 200
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            poll = client.get("/v2/tasks/t-timeout",
+                              headers={"Authorization": "Bearer secret"}).json()
+            if poll.get("status") != "processing":
+                break
+            time.sleep(0.02)
+    assert poll["status"] == "fail"
+    assert poll["code"] == 1002

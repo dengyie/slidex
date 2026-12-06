@@ -5,12 +5,13 @@
 
 import asyncio
 import base64
-import json
 import random
 import secrets
 from typing import Optional, Dict, Any
 from loguru import logger
 from playwright.async_api import Page
+
+from slidex._env import env_int
 from slidex.vision import ChallengeType
 
 
@@ -25,6 +26,8 @@ class CaptchaRemoteController:
         self.websocket_connections: Dict[str, Any] = {}
         self.recording_enabled: bool = True
         self.session_recordings: Dict[str, list] = {}
+        # 已达录制上限的 session（告警去重；close_session/finish_recording 清理）
+        self._recording_cap_warned: set[str] = set()
         # 一次性控制页票据：ticket -> session_id。控制 URL 携带 ticket 而非长期
         # token，服务端在页面 GET 时兑换成 token 注入页面内存并立即作废 ticket，
         # 长期 token 不再进入 URL（会进访问日志/Referer/浏览器历史）。
@@ -106,7 +109,11 @@ class CaptchaRemoteController:
 
     def verify_session_token(self, session_id: str, token: Optional[str]) -> bool:
         expected = self.get_session_token(session_id)
-        return bool(expected and token and secrets.compare_digest(expected, token))
+        # compare_digest 对非 ASCII str 会抛 TypeError；先校验成 ASCII 字符串，
+        # 坏输入只返回 False（上层落 403/1008），绝不让类型错误冒成 500。
+        if not expected or not isinstance(token, str) or not token.isascii() or not expected.isascii():
+            return False
+        return bool(secrets.compare_digest(expected.encode("ascii"), token.encode("ascii")))
 
     async def _screenshot_captcha_area(self, page: Page, captcha_info: Dict[str, Any]) -> bytes:
         try:
@@ -389,10 +396,22 @@ class CaptchaRemoteController:
             return False
 
     def _record_event(self, session_id: str, event_type: str, x: int, y: int):
-        if session_id not in self.session_recordings:
-            self.session_recordings[session_id] = []
+        # 单会话录制上限：异常客户端（或按住鼠标狂发 move）不能把内存吃穿。
+        # 到顶后丢弃新事件只告警一次；env 可调，默认 50k 事件。
+        cap = env_int("SLIDEX_REMOTE_MAX_EVENTS_PER_SESSION", 50000, minimum=1)
+        events = self.session_recordings.get(session_id)
+        if events is None:
+            events = self.session_recordings[session_id] = []
+        if len(events) >= cap:
+            if session_id not in self._recording_cap_warned:
+                self._recording_cap_warned.add(session_id)
+                logger.warning(
+                    f"recording event cap reached for {session_id} ({cap}); "
+                    "dropping further events"
+                )
+            return
         now = asyncio.get_event_loop().time()
-        self.session_recordings[session_id].append({
+        events.append({
             "event_type": event_type,
             "x": x,
             "y": y,
@@ -401,6 +420,7 @@ class CaptchaRemoteController:
 
     def finish_recording(self, session_id: str) -> Optional[dict]:
         events = self.session_recordings.pop(session_id, [])
+        self._recording_cap_warned.discard(session_id)
         if not events or len(events) < 3:
             return None
 
@@ -477,6 +497,11 @@ class CaptchaRemoteController:
         return session_id in self.active_sessions
 
     async def close_session(self, session_id: str):
+        # 会话关联的临时状态一并清理：录制事件、WS 注册、一次性票据、审计（随
+        # active_sessions 删除）。只关会话不清理会让内存表持续增长。
+        self.session_recordings.pop(session_id, None)
+        self._recording_cap_warned.discard(session_id)
+        self.websocket_connections.pop(session_id, None)
         if session_id in self.active_sessions:
             del self.active_sessions[session_id]
             # 一并清理关联的一次性控制票

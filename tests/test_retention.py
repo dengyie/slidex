@@ -13,23 +13,36 @@
 """
 
 import json
-import time
 import os
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 import slidex._retention as retention_mod
+from slidex._filelock import file_lock
 from slidex._retention import RetentionManager
 
 
 class FakeClient:
-    """假 mango-drive 客户端。fail_paths 里的路径上传必失败。"""
+    """假 mango-drive 客户端。fail_paths 里的路径上传必失败。
 
-    def __init__(self, fail: bool = False, fail_paths=()):
+    ``verify_fail`` / ``verify_fail_paths`` 模拟「PUT 成功但远端 readback
+    不一致」——这一档必须让调用方保留本地（只信 verified 结果）。
+    """
+
+    def __init__(self, fail: bool = False, fail_paths=(), *, verify_fail: bool = False,
+                 verify_fail_paths=()):
         self.fail = fail
         self.fail_paths = set(fail_paths)
+        self.verify_fail = verify_fail
+        self.verify_fail_paths = set(verify_fail_paths)
         self.puts = []
+        self.verified_puts = []
+
+    def ensure_dir(self, remote_path):
+        return True
 
     def put_bytes(self, remote_path, data):
         self.puts.append((remote_path, data))
@@ -43,6 +56,19 @@ class FakeClient:
         except OSError:
             return False
         return self.put_bytes(remote_path, data)
+
+    def put_bytes_verified(self, remote_path, data):
+        self.verified_puts.append((remote_path, data))
+        if self.verify_fail or remote_path in self.verify_fail_paths:
+            return False
+        return self.put_bytes(remote_path, data)
+
+    def put_file_verified(self, remote_path, local_path):
+        try:
+            data = Path(local_path).read_bytes()
+        except OSError:
+            return False
+        return self.put_bytes_verified(remote_path, data)
 
 
 @pytest.fixture
@@ -295,44 +321,208 @@ def test_run_all_batches(env_dirs):
     assert not rep.errors
 
 
-def test_events_cleanup_holds_lock(env_dirs):
-    """清理 events.jsonl 时必须持锁（防 replace 换 inode 丢行）。"""
-    import threading
-    from slidex._filelock import file_lock
+def test_events_slow_upload_releases_lock_writer_keeps_lines(env_dirs):
+    """P1 回归：上传慢时必须先释放锁，写入方在上传窗口内追加的行不丢。
 
+    旧实现把网络上传放在锁内，慢网络超 30s 等锁超时后写入方拿不到锁会
+    跳过写入 → 丢行。新实现上传阶段不持锁，写入方可自由拿锁。
+    """
+    _, tele, _ = env_dirs
+    path = tele / "events.jsonl"
+    cold = json.dumps({"event": "cold", "timestamp": 1_700_000_000})
+    hot = json.dumps({"event": "hot", "timestamp": 1_799_999_000})
+    path.write_text(cold + "\n" + hot + "\n", encoding="utf-8")
+
+    upload_started = threading.Event()
+    writer_done = threading.Event()
+    release_upload = threading.Event()
+    writer_acquired = {}
+
+    class SlowClient(FakeClient):
+        def put_bytes_verified(self, remote_path, data):
+            upload_started.set()
+            assert release_upload.wait(5.0), "test timeout waiting for release"
+            return super().put_bytes_verified(remote_path, data)
+
+    client = SlowClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000,
+                           lock_timeout_s=1.0)
+
+    def writer():
+        assert upload_started.wait(5.0)
+        with file_lock(path, timeout_s=2.0) as got:
+            writer_acquired["got"] = got
+            if got:
+                with path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"event": "new", "timestamp": 1_800_000_000}) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+        writer_done.set()
+
+    cleaner = threading.Thread(target=mgr.cleanup_events)
+    wt = threading.Thread(target=writer)
+    cleaner.start()
+    wt.start()
+    assert upload_started.wait(5.0), "上传应已开始"
+    assert writer_done.wait(5.0), "上传期间写入方必须完成"
+    release_upload.set()
+    cleaner.join(10)
+
+    assert writer_acquired.get("got") is True, "上传慢时写入方必须能拿到锁"
+    content = path.read_text(encoding="utf-8")
+    assert "cold" not in content, "已确认上传的冷行应被裁掉"
+    assert "hot" in content, "窗口内热行必须保留"
+    assert content.count('"event": "new"') == 1, "上传窗口内新写入的行不能丢"
+
+
+def test_events_second_lock_timeout_keeps_all(env_dirs, monkeypatch):
+    """第二次拿不到锁 → 保守保留全部，不删本地（远端已有副本，幂等）。"""
+    _, tele, _ = env_dirs
+    path = tele / "events.jsonl"
+    cold = json.dumps({"event": "cold", "timestamp": 1_700_000_000})
+    hot = json.dumps({"event": "hot", "timestamp": 1_799_999_000})
+    path.write_text(cold + "\n" + hot + "\n", encoding="utf-8")
+
+    calls = {"n": 0}
+
+    @contextmanager
+    def fake_lock(target, *, timeout_s=30.0):
+        calls["n"] += 1
+        yield calls["n"] == 1  # 仅第一次（快照）拿得到锁
+
+    monkeypatch.setattr(retention_mod, "file_lock", fake_lock)
+    client = FakeClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_events()
+
+    # 文件必须原样保留（冷行 + 热行都在），没有删任何本地行
+    content = path.read_text(encoding="utf-8")
+    assert "cold" in content and "hot" in content
+    assert not rep.archived, "第二次锁拿不到时不应把日记账记为已删"
+    assert rep.kept_local, "保守保留应有 kept_local 记账"
+    assert rep.errors
+
+
+def test_events_phase1_lock_timeout_keeps_local(env_dirs, monkeypatch):
+    """快照阶段就拿不到锁 → 整轮跳过，绝不读/改本地。"""
     _, tele, _ = env_dirs
     path = tele / "events.jsonl"
     path.write_text(json.dumps({"timestamp": 1_700_000_000}) + "\n", encoding="utf-8")
-    inside = threading.Event()
-    release = threading.Event()
-    observed = {}
 
-    def watcher():
-        # 模拟写入方：清理持锁期间拿不到锁
-        with file_lock(path):
-            observed["acquired"] = True
+    @contextmanager
+    def fake_lock(target, *, timeout_s=30.0):
+        yield False
 
-    mgr = RetentionManager(client=FakeClient(), hot_days=7, now=1_800_000_000)
+    monkeypatch.setattr(retention_mod, "file_lock", fake_lock)
+    client = FakeClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_events()
+    assert not client.puts
+    assert path.exists()
+    assert rep.skipped
 
-    orig = mgr.cleanup_events
 
-    def patched():
-        # 清理方先拿到锁（真实实现里 cleanup_events 内部就是持锁的）
-        with file_lock(path):
-            inside.set()
-            release.wait(2.0)
-            return orig()
+def test_screenshot_verified_readback_failure_keeps_local(env_dirs):
+    """P2 回归：verified 读回不一致时本地证据绝不删。"""
+    shots, _, _ = env_dirs
+    old = shots / "zai-cdp_x_20260101_120000.png"
+    old.write_bytes(b"old-png")
+    client = FakeClient(verify_fail=True)
+    mgr = RetentionManager(client=client, hot_days=7, now=_old_ts(30, 1_800_000_000))
+    rep = mgr.cleanup_screenshots()
+    assert old.exists(), "verified 失败必须保留本地"
+    assert len(rep.kept_local) == 1
+    assert not rep.archived
 
-    cleaner = threading.Thread(target=patched)
-    cleaner.start()
-    assert inside.wait(2.0), "清理方应先拿到锁"
-    t = threading.Thread(target=watcher)
-    t.start()
-    time.sleep(0.2)
-    observed["acquired_while_locked"] = observed.get("acquired", False)
-    release.set()
-    cleaner.join()
-    t.join()
-    assert observed.get("acquired") is True
-    # 关键：清理持锁期间写入方拿不到锁
-    assert observed["acquired_while_locked"] is False
+
+# ── 训练孤儿（P2：枚举全部文件 + rmdir，禁 rmtree）──────────
+
+def test_training_orphan_uploads_all_regular_files(env_dirs):
+    """P2 回归：目录内出现固定 4 文件之外的普通文件也必须传走，不丢。"""
+    _, _, train = env_dirs
+    d = train / "20260101-120000-abcd"
+    d.mkdir()
+    (d / "meta.json").write_text("{}", encoding="utf-8")
+    (d / "bg.png").write_bytes(b"bg")
+    (d / "notes.txt").write_bytes(b"extra-evidence")
+    os.utime(d, (_old_ts(30, 1_800_000_000), _old_ts(30, 1_800_000_000)))
+    client = FakeClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_training_orphans()
+    assert not d.exists()
+    assert len(rep.archived) == 1
+    uploaded = [r for r, _ in client.verified_puts]
+    assert any(r.endswith("notes.txt") for r in uploaded), "额外文件必须上传"
+    assert len(uploaded) == 3
+
+
+def test_training_orphan_partial_failure_keeps_directory(env_dirs):
+    """P2 回归：任一文件无法确认上传 → 整个目录保留（已确认的也不删）。"""
+    _, _, train = env_dirs
+    d = train / "20260101-120000-abcd"
+    d.mkdir()
+    (d / "meta.json").write_text("{}", encoding="utf-8")
+    (d / "bg.png").write_bytes(b"bg")
+    os.utime(d, (_old_ts(30, 1_800_000_000), _old_ts(30, 1_800_000_000)))
+    bad_remote = f"{retention_mod.REMOTE_PREFIX}/training/{d.name}/bg.png"
+    client = FakeClient(verify_fail_paths=[bad_remote])
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_training_orphans()
+    assert d.exists(), "部分上传失败时目录必须保留"
+    assert (d / "meta.json").exists(), "即使已确认上传的文件也不删"
+    assert (d / "bg.png").exists()
+    assert not rep.archived
+    assert rep.kept_local
+
+
+def test_training_orphan_hot_window_kept(env_dirs):
+    """mtime 在热窗口内 → 整个目录保留，不上传。"""
+    _, _, train = env_dirs
+    d = train / "20260101-120000-abcd"
+    d.mkdir()
+    (d / "meta.json").write_text("{}", encoding="utf-8")
+    os.utime(d, (1_800_000_000, 1_800_000_000))  # 现在
+    client = FakeClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_training_orphans()
+    assert d.exists()
+    assert not client.verified_puts
+    assert len(rep.skipped) == 1
+
+
+def test_training_orphan_success_deletes_via_rmdir_not_rmtree(env_dirs, monkeypatch):
+    """P2 回归：成功路径只用 rmdir 删空目录，禁止 shutil.rmtree。"""
+    import shutil
+    def boom(*args, **kwargs):
+        raise AssertionError("rmtree 不得被 retention 使用")
+    monkeypatch.setattr(shutil, "rmtree", boom)
+
+    _, _, train = env_dirs
+    d = train / "20260101-120000-abcd"
+    d.mkdir()
+    (d / "meta.json").write_text("{}", encoding="utf-8")
+    os.utime(d, (_old_ts(30, 1_800_000_000), _old_ts(30, 1_800_000_000)))
+    client = FakeClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_training_orphans()
+    assert not d.exists(), "全部确认后目录应被 rmdir 删掉"
+    assert len(rep.archived) == 1
+
+
+def test_training_orphan_uploads_nested_files_before_empty_directory_removal(env_dirs):
+    """P2 回归：目录内还有子目录等非普通文件时，rmdir 失败 → 整目录保留。"""
+    _, _, train = env_dirs
+    d = train / "20260101-120000-abcd"
+    d.mkdir()
+    (d / "meta.json").write_text("{}", encoding="utf-8")
+    sub = d / "nested"
+    sub.mkdir()
+    (sub / "x").write_text("x", encoding="utf-8")
+    os.utime(d, (_old_ts(30, 1_800_000_000), _old_ts(30, 1_800_000_000)))
+    client = FakeClient()
+    mgr = RetentionManager(client=client, hot_days=7, now=1_800_000_000)
+    rep = mgr.cleanup_training_orphans()
+    assert not d.exists()
+    assert any(remote.endswith("/nested/x") and data == b"x"
+               for remote, data in client.verified_puts)
+    assert rep.archived

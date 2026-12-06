@@ -9,7 +9,7 @@
 ``fcntl.flock`` 排他锁。锁文件的 inode 永不改变，所以：
 - 写入方：持锁 → open → 写 → 释放。清理期间（持锁）写入方阻塞，
   清理释放后写入方 open 到的是**新 inode**，行不会丢。
-- 清理方：持锁 → 读 → 上传 → 替换 → 释放。
+- 清理方：持锁快照 → 释放并上传 → 重新持锁重读/替换 → 释放。
 
 **降级**：非 POSIX 平台（Windows）无 ``fcntl``，此时退化为
 **无锁**（best-effort）。调用方拿不到锁不会报错——遥测写入与清理都
@@ -44,8 +44,9 @@ def file_lock(target: Path, *, timeout_s: float = 30.0) -> Iterator[bool]:
     """对 ``target`` 加排他锁。yield 出的布尔值表示是否真的拿到锁。
 
     拿不到锁（超时 / 无 fcntl）也**照常进入 with 体**——调用方的
-    正确性不依赖锁（锁只是消除竞态窗口，不是唯一正确性来源），只是
-    少一道保险。绝不抛异常。
+    必须检查 acquired；需要互斥的读写在 False 时应保守跳过。
+    flock 由内核在 fd 关闭或进程退出时释放，遗留锁文件不代表锁仍被占用。
+    永不 unlink 锁文件，以免两个 inode 上的锁同时被持有。
     """
     lk = lock_path_for(target)
     acquired = False

@@ -1,0 +1,9 @@
+[Unit]
+Description=HA health probe for slidex-captcha + nace-egress
+
+[Service]
+Type=oneshot
+ExecStart=/opt/nace-egress/health_probe.sh
+# 单次探针最坏耗时 ≈ slidex 8s + browser 60s + nace (12+12+6)s ≈ 98s。
+# 默认 90s 会在慢链路上误杀正在跑的探针；给 120s，超时仍由 timeout 命令兜底。
+TimeoutStartSec=120

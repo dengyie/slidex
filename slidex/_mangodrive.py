@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -81,11 +82,11 @@ class MangoDriveClient:
 
     @staticmethod
     def _http_put(url: str, *, headers: Dict[str, str], payload: bytes,
-                  timeout: float = 30) -> int:
+                  timeout: float = 30) -> tuple[int, bytes]:
         import urllib.request
         req = urllib.request.Request(url, data=payload, method="PUT", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status
+            return resp.status, resp.read()
 
     # ── 鉴权 ──────────────────────────────────────────────────
 
@@ -134,16 +135,34 @@ class MangoDriveClient:
 
     # ── 上传 ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _business_ok(body: bytes) -> bool:
+        """PUT 响应体业务码校验（OpenList ``code``；200/0 为成功）。
+
+        只看 HTTP 2xx 不够：OpenList 在磁盘满/路径非法等业务失败时仍可能
+        返回 HTTP 200 + ``{"code": 500, ...}``。必须与同文件 ``ensure_dir`` /
+        ``remove`` 保持同一口径，否则失败的 PUT 会被当成功、本地证据被误删。
+        """
+        if not body:
+            return False
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(data, dict) and data.get("code") in (200, 0)
+
     def put_bytes(self, remote_path: str, data: bytes, *, timeout_s: float = 30.0) -> bool:
         """上传字节到 ``remote_path``（用户相对路径，如 /training/x/meta.json）。
 
-        返回 True=已确认上传（可安全删本地），False=失败（本地必须保留）。
+        返回 True=已确认上传（HTTP 200 且业务码 200/0），False=失败
+        （本地必须保留）。注意本方法**不做远端 readback**；需要「远端确实
+        存在且大小一致」的强保证请用 :meth:`put_bytes_verified`。
         """
         token = self._fetch_token(timeout_s=timeout_s)
         if not token:
             return False
         try:
-            status = self._http_put(
+            status, body = self._http_put(
                 f"{self.base_url}/api/fs/put",
                 headers={
                     "Authorization": token,
@@ -157,18 +176,126 @@ class MangoDriveClient:
             logger.debug(f"mangodrive: put {remote_path} failed: {exc}")
             return False
         if status != 200:
-            logger.debug(f"mangodrive: put {remote_path} -> {status}")
+            logger.debug(f"mangodrive: put {remote_path} -> HTTP {status}")
+            return False
+        if not self._business_ok(body):
+            logger.debug(f"mangodrive: put {remote_path} rejected by server: {body[:200]!r}")
             return False
         return True
 
     def put_file(self, remote_path: str, local_path: Path) -> bool:
-        """上传本地文件到 ``remote_path``。读文件失败同样返回 False。"""
+        """上传本地文件到 ``remote_path``。读文件失败同样返回 False。
+
+        与 :meth:`put_bytes` 一样只校验 HTTP + 业务码，不做 readback。
+        清理/淘汰链路应使用 :meth:`put_file_verified`。
+        """
         try:
             data = Path(local_path).read_bytes()
         except Exception as exc:
             logger.debug(f"mangodrive: read {local_path} failed: {exc}")
             return False
         return self.put_bytes(remote_path, data)
+
+    def _remote_entry(self, remote_path: str, *, timeout_s: float = 30.0) -> dict | None:
+        """在远端父目录里查一个条目的元数据（含 size / 可选 sha256）。"""
+        parent, _, name = remote_path.rstrip("/").rpartition("/")
+        if not name:
+            return None
+        entries = self.list_dir(parent or "/", timeout_s=timeout_s)
+        if not entries:
+            return None
+        for item in entries:
+            if (
+                isinstance(item, dict)
+                and item.get("name") == name
+                and not item.get("is_dir")
+            ):
+                return item
+        return None
+
+    def put_bytes_verified(
+        self,
+        remote_path: str,
+        data: bytes,
+        *,
+        timeout_s: float = 30.0,
+        verify_retries: int = 5,
+        verify_poll_s: float = 0.5,
+    ) -> bool:
+        """PUT 后通过目录列表回读远端 size（及可用时的 sha256）才返回 True。
+
+        OpenList 的 PUT 可能是异步提交：刚 PUT 完立刻 list 可能读到旧大小，
+        因此带有限次轮询。**只有确认远端大小（与可选 SHA）一致才返回 True**；
+        任何不确定一律 False，调用方据此保留本地原件。
+        """
+        if not self.put_bytes(remote_path, data, timeout_s=timeout_s):
+            return False
+        return self._verify_remote_file(
+            remote_path,
+            expected_size=len(data),
+            expected_sha=hashlib.sha256(data).hexdigest(),
+            timeout_s=timeout_s,
+            verify_retries=verify_retries,
+            verify_poll_s=verify_poll_s,
+        )
+
+    def put_file_verified(
+        self,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout_s: float = 30.0,
+        verify_retries: int = 5,
+        verify_poll_s: float = 0.5,
+    ) -> bool:
+        """上传本地文件并做远端 readback 校验，确认存在且大小一致才 True。
+
+        清理/淘汰链路**只能**用本方法：只有它可以安全作为「删本地」的凭据。
+        """
+        try:
+            data = Path(local_path).read_bytes()
+        except OSError as exc:
+            logger.debug(f"mangodrive: read {local_path} failed: {exc}")
+            return False
+        return self.put_bytes_verified(
+            remote_path,
+            data,
+            timeout_s=timeout_s,
+            verify_retries=verify_retries,
+            verify_poll_s=verify_poll_s,
+        )
+
+    def _verify_remote_file(
+        self,
+        remote_path: str,
+        *,
+        expected_size: int,
+        expected_sha: str | None,
+        timeout_s: float,
+        verify_retries: int,
+        verify_poll_s: float,
+    ) -> bool:
+        attempts = max(1, int(verify_retries))
+        for attempt in range(attempts):
+            try:
+                entry = self._remote_entry(remote_path, timeout_s=timeout_s)
+            except (OSError, TypeError, ValueError) as exc:
+                logger.warning("mangodrive: cannot verify %s: %s", remote_path, exc)
+                entry = None
+            if entry is not None:
+                size = entry.get("size")
+                if type(size) is int and size == expected_size:
+                    remote_sha = entry.get("sha256")
+                    if (
+                        expected_sha is None
+                        or not isinstance(remote_sha, str)
+                        or remote_sha.lower() == expected_sha
+                    ):
+                        return True
+            if attempt + 1 < attempts and verify_poll_s > 0:
+                time.sleep(verify_poll_s)
+        logger.warning("mangodrive: remote size/SHA verification failed: %s", remote_path)
+        return False
 
     def list_dir(self, remote_path: str, *, timeout_s: float = 30.0) -> Optional[list]:
         """列远端目录，规范化 OpenList 两种常见响应形态。"""
@@ -181,13 +308,15 @@ class MangoDriveClient:
                 method="POST",
                 headers={"Authorization": token, "Content-Type": "application/json"},
                 payload=json.dumps({"path": remote_path, "password": "",
-                                    "page": 1, "per_page": 1000}).encode("utf-8"),
+                                    "page": 1, "per_page": 1000, "refresh": True}).encode("utf-8"),
                 timeout=max(1.0, float(timeout_s)),
             )
         except Exception as exc:
             logger.debug(f"mangodrive: list {remote_path} failed: {exc}")
             return None
         if not isinstance(data, dict):
+            return None
+        if data.get("code") not in (200, 0):
             return None
         body = data.get("data")
         if isinstance(body, list):

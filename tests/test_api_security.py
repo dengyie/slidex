@@ -169,3 +169,65 @@ async def test_trajectory_with_broken_geometry_is_refused(monkeypatch, tmp_path)
 
     assert exc.value.status_code == 400
     assert not any((tmp_path / "owner-user").glob("trajectory_*.json"))
+
+
+# ══════════════ token 类型校验 / 会话资源清理 ══════════════
+
+
+def test_verify_session_rejects_non_string_token():
+    captcha_controller.active_sessions.clear()
+    captcha_controller.active_sessions["s1"] = {"token": "secret"}
+    for bad in (123, {"token": "secret"}, ["secret"], b"secret"):
+        with pytest.raises(HTTPException) as exc:
+            _verify_session_or_404("s1", bad)
+        assert exc.value.status_code == 403
+    captcha_controller.active_sessions.clear()
+
+
+def test_verify_session_rejects_non_ascii_token():
+    captcha_controller.active_sessions.clear()
+    captcha_controller.active_sessions["s1"] = {"token": "secret"}
+    with pytest.raises(HTTPException) as exc:
+        _verify_session_or_404("s1", "tökén")
+    assert exc.value.status_code == 403
+    captcha_controller.active_sessions.clear()
+
+
+@pytest.mark.asyncio
+async def test_close_session_clears_recordings_audit_and_ws():
+    from slidex.remote import CaptchaRemoteController
+
+    ctrl = CaptchaRemoteController()
+    ctrl.active_sessions["s1"] = {"token": "secret", "audit": [{"event": "x"}]}
+    ctrl.session_recordings["s1"] = [{"event_type": "move"}]
+    ctrl.websocket_connections["s1"] = object()
+    ctrl._recording_cap_warned.add("s1")
+    ctrl.control_tickets["t1"] = "s1"
+
+    await ctrl.close_session("s1")
+
+    assert "s1" not in ctrl.active_sessions
+    assert "s1" not in ctrl.session_recordings
+    assert "s1" not in ctrl.websocket_connections
+    assert "s1" not in ctrl._recording_cap_warned
+    assert "t1" not in ctrl.control_tickets
+
+
+@pytest.mark.asyncio
+async def test_recording_event_cap_drops_and_warns_once(monkeypatch):
+    from loguru import logger
+
+    from slidex.remote import CaptchaRemoteController
+
+    monkeypatch.setenv("SLIDEX_REMOTE_MAX_EVENTS_PER_SESSION", "2")
+    ctrl = CaptchaRemoteController()
+    # 生产日志走 loguru（stderr sink），Python 的 caplog 抓不到——用临时 sink 收。
+    messages = []
+    sink_id = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        for i in range(20):
+            ctrl._record_event("s1", "move", i, i)
+    finally:
+        logger.remove(sink_id)
+    assert len(ctrl.session_recordings["s1"]) == 2
+    assert sum("recording event cap reached" in m for m in messages) == 1

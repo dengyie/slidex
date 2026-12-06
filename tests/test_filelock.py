@@ -18,8 +18,6 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
-
 from slidex._filelock import file_lock, lock_path_for
 
 
@@ -115,3 +113,48 @@ def test_timeout_returns_not_acquired(tmp_path, monkeypatch):
     finally:
         release.set()
         t.join()
+
+
+def test_timeout_yields_false_without_deleting_lock(tmp_path):
+    """超时后必须 yield False，且不得删除/破坏锁文件（调用方据此保守写入）。"""
+    target = tmp_path / "f.txt"
+    lk = lock_path_for(target)
+    holder_ready = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        with file_lock(target) as got:
+            assert got is True
+            holder_ready.set()
+            release.wait(2.0)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert holder_ready.wait(2.0)
+    try:
+        with file_lock(target, timeout_s=0.15) as got:
+            assert got is False
+        assert lk.is_file(), "超时不得删除锁文件"
+        # 持锁方仍未释放时，再来一次也必须拿不到（不能误解锁）
+        with file_lock(target, timeout_s=0.15) as got2:
+            assert got2 is False
+    finally:
+        release.set()
+        t.join()
+    # 持锁方释放后恢复正常
+    with file_lock(target, timeout_s=0.5) as got3:
+        assert got3 is True
+
+
+def test_stale_lock_file_does_not_block_new_holder(tmp_path):
+    """陈旧锁文件本身不构成死锁：flock 随 fd 关闭自动释放，无需清理器。"""
+    target = tmp_path / "f.txt"
+    lk = lock_path_for(target)
+    lk.write_text("stale", encoding="utf-8")
+    os.utime(lk, (1, 1))
+    with file_lock(target, timeout_s=0.5) as got:
+        assert got is True
+    # 锁文件保留（inode 恒定才能互斥），但下一次仍能拿到
+    assert lk.is_file()
+    with file_lock(target, timeout_s=0.5) as got2:
+        assert got2 is True
