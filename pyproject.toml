@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slidex"
-version = "0.16.17"
+version = "0.16.18"
 description = "专业滑块验证码求解库 | Professional CAPTCHA Solver — Multi-provider auto-detection, CDP mode, point-select, hCaptcha, PX press-token service, plugin-extensible"
 requires-python = ">=3.10"
 license = "MIT"
@@ -29,8 +29,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# extra 键保留 automation-kit 作为调用面；实际发行名自 2026-12-12 起为
+# dengyie-automation-kit（kit 上架 PyPI 时被名称混淆保护拒用原名，见其 CHANGELOG
+# 0.6.1）。依赖必须按新发行名声明，否则 pip 按名解析会去 PyPI 找旧名 → 404。
 automation-kit = [
-    "automation-kit>=0.5.0,<0.7.0",
+    "dengyie-automation-kit>=0.5.0,<0.7.0",
 ]
 # 纯图片无块图缺口检测的可选深度学习后端（YOLO/ONNX，自带模型权重）。
 # 未安装时 SliderImageSolver 静默回退到零依赖的模板匹配 / 轮廓 / 列剖面策略。

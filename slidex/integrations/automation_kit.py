@@ -25,7 +25,8 @@ def _import_automation_kit_types() -> Tuple[Any, Any, Any, Any, Any]:
         from automation_core.drivers import ArtifactHandle
     except ImportError as exc:
         raise ImportError(
-            "automation-kit>=0.5.0 is required. Install slidex[automation-kit] "
+            "dengyie-automation-kit>=0.5.0 is required (distribution renamed from "
+            "automation-kit on 2026-12-12). Install slidex[automation-kit] "
             "to use SlidexVisualCapability."
         ) from exc
     return (

@@ -1,6 +1,25 @@
 # Changelog
 
-## [0.16.17] - 2026-12-06
+## [0.16.18] - 2026-12-12
+
+automation-kit 发行名变更适配：kit 上架 PyPI 时被名称混淆保护拒用原名
+`automation-kit`，发行名改为 `dengyie-automation-kit`（kit CHANGELOG 0.6.1）。
+
+### Fixed
+
+- `pyproject.toml` extra `automation-kit` 的依赖声明改为按新发行名解析
+  （`dengyie-automation-kit>=0.5.0,<0.7.0`）。extra 键 `slidex[automation-kit]`
+  保持不变；不改的话 sibling 检出后 `pip install "slidex[automation-kit]"` 会因
+  名字不匹配去 PyPI 找旧名 → 404 硬失败。
+- `slidex/integrations/automation_kit.py` ImportError 文案同步新发行名。
+
+### Compatibility
+
+- 导入路径不变（`automation_core.*` 是 kit 的模块名，不受发行名影响）；sibling
+  `pip install -e ./automation-kit` 后 `pip install -e "./slidex[automation-kit]"`
+  恢复可解析。CI 安装链（`[dev,remote]` extras，不触该 extra）不受影响。
+
+ - 2026-12-06
 
 全面深查后的四域修复：判据残余误判（关窗假通过 / 白烧预算）、服务面安全闸缺省、
 持久化链路的「HTTP 200 即成功」与锁语义、部署与 HA 资产的主机漂移和凭据泄漏。
