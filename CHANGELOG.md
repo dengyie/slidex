@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.16.19] - 2026-12-13
+
+打码站服务化白鸽 token 型通道：`turnstile` / `cf_clearance` 两个新打码类型。0.12.0 的
+`slidex.external.pigeonw` 客户端一直只在调用方侧，打码站本身不暴露；0.12.3 的服务化
+设计（见运维手册）从未合入 main、从未上生产。本批按该设计补齐——白鸽 key 只存在于
+打码站服务端，调用方（daily-checkin 签到 runner 等）只需打码站自己的 key。
+
+### Added
+
+- **`turnstile` / `cf_clearance` 打码类型**（`slidex/service/handlers.py`）：
+  `PigeonwHandler`（别名 `turnstile_token`）与 `PigeonwCfClearanceHandler`（别名
+  `cfclearance` / `cloudflare_clearance`）两个实例——`HandlerRegistry.canonical_types()`
+  每个 handler 只出一个名字，拆开 `/health` 的 `types` 才会同时列出两种类型。
+  payload 取 `url`（或 `websiteURL`）+ `sitekey`（turnstile 必填）+ 可选
+  `action` / `cdata` / `proxy`（URL 串或 `{host,port[,type,login,password]}`）。
+  `validate()` 让参数错误在创建任务时即 422（计入 caller_error，不污染 fail_24h）；
+  proxy 给了却解析不出同样 422——静默丢弃会让任务落到节点默认出口，cf_clearance
+  必然不可用且难归因。
+- 成功信封：turnstile `{result, token, userAgent, method, elapsed_time[, proxy]}`；
+  cf_clearance `{result, cookies, cf_clearance, userAgent, proxy, elapsed_time}`。
+  实际解题 `proxy` 原样透出（同出口铁律：token / clearance 绑定解题出口 IP + UA）。
+- 失败分类（`message` 以平台 `errorCode` 开头，v2 fail 信封靠它分流）：
+  `pigeonw_not_configured`（未配 key / 白鸽 401，不可重试）、`pigeonw_timeout`
+  （`code=1002`，可重试）、`pigeonw_unsolvable`（errorId=1，可重试、不计费）、
+  `pigeonw_http_error`（402/403 额度或禁用不可重试；429/5xx/网络/空结果可重试）。
+- `create_app(pigeonw_client_factory=…)` 依赖注入；key 惰性读取——`SLIDEX_PIGEONW_KEY`
+  缺失不阻塞启动，任务到达时确定性失败。
+- `/health` 新增 `pigeonw_configured`（bool），如实报告 token 型通道是否可用。
+  `SLIDEX_PIGEONW_TIMEOUT`（默认 150s）：白鸽轮询预算，恒 ≤ 服务硬预算
+  `SLIDEX_SOLVE_BUDGET - 20`。`client.solve` 是同步阻塞，走 `asyncio.to_thread`——
+  线程无法被 `wait_for` 取消，预算必须先于硬预算到期，否则每次超时都遗留一个
+  仍在轮询的工作线程。调用方可用 payload 的 `timeout`（秒）进一步封顶：调用方
+  等多久站里就只等多久，免得调用方已放弃、白鸽事后解出照样计费。
+- `deploy/slidex-captcha.env.example` 补白鸽 key 配置位；`deploy/README.md` 补通道说明；
+  `slidex/service` 导出两个 handler。
+
+### Tests
+
+- 新增 `tests/test_service_pigeonw.py` 37 项（假 client，零网络、零真 key）：信封形状、
+  proxy 解析与透出、调用方 timeout 封顶、创建即 422、错误分类、阻塞 client 不卡
+  事件循环、预算封顶。
+- 本机全量与 `origin/main` 基线对比：失败集逐项一致（39 项均为 Windows venv 缺
+  tzdata / 浏览器 / fcntl 的环境性既有失败），新增项全过，零回归。
+
 ## [0.16.18] - 2026-12-12
 
 automation-kit 发行名变更适配：kit 上架 PyPI 时被名称混淆保护拒用原名

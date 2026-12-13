@@ -46,6 +46,10 @@ _KIND_TO_CODE = {
     "challenge_proxy_auth": SOLVE_PROXY_AUTH,
     "px_token_blocked": SOLVE_BLOCKED,
     "px_blocked": SOLVE_BLOCKED,
+    # 白鸽通道（turnstile / cf_clearance）：只有「预算内没出结果」是超时；
+    # 其余 pigeonw_* kind（not_configured / unsolvable / http_error）落默认
+    # 1001，处置方向看 data.retryable。
+    "pigeonw_timeout": SOLVE_TIMEOUT,
     "solver_internal_error": INTERNAL,
     "internal_error": INTERNAL,
 }

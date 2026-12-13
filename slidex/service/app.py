@@ -15,6 +15,10 @@
 都为空时服务以开放模式启动并打印警告（仅本机/内网调试）。
 
 不落盘：任务只活在内存里，完成即弃；日志只出 token 前缀与长度。
+
+token 型通道（``turnstile`` / ``cf_clearance``）：handler 转调白鸽打码平台
+（``slidex.external.pigeonw``），白鸽 key 只在服务端 ``SLIDEX_PIGEONW_KEY``；
+未配置时服务照常启动，这两个类型的任务到达即确定性失败。
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Optional, Sequence, Tuple
 
 
 def _load_env_file(path: str = "/etc/slidex-captcha.env") -> None:
@@ -68,7 +72,13 @@ from slidex._env import env_bool, env_float, env_int
 from slidex.px import PxPressSolver
 
 from . import codes
-from .handlers import GeeTestV3Handler, PxPressHandler, SliderCdpHandler
+from .handlers import (
+    GeeTestV3Handler,
+    PigeonwCfClearanceHandler,
+    PigeonwHandler,
+    PxPressHandler,
+    SliderCdpHandler,
+)
 from .registry import HandlerFailure, HandlerRegistry, normalize_type
 
 # 需求单 §3.2/§6：服务内部求解预算 ≤150s；留一点序列化/收尾余量。
@@ -518,6 +528,7 @@ def create_app(
     solver: Optional[Any] = None,
     geetest_solver_factory: Optional[Any] = None,
     slider_cdp_solver_factory: Optional[Any] = None,
+    pigeonw_client_factory: Optional[Callable[[], Any]] = None,
     task_ttl_s: int = _TASK_TTL_S,
 ) -> FastAPI:
     """构造服务。所有依赖可注入，测试零网络/零浏览器。"""
@@ -529,10 +540,19 @@ def create_app(
         PxPressHandler(px_solver),
         GeeTestV3Handler(geetest_solver_factory),
         SliderCdpHandler(slider_cdp_solver_factory),
+        # 必须是两个实例而非一个 handler 挂多个 type_names：
+        # HandlerRegistry.canonical_types() 每个 handler 只出一个名字，拆开
+        # /health 的 types 才会同时列出 turnstile 与 cf_clearance。
+        PigeonwHandler(pigeonw_client_factory),
+        PigeonwCfClearanceHandler(pigeonw_client_factory),
     ]
     handler_registry = registry or HandlerRegistry(handlers)
     auth = _Auth(tuple(keys) if keys is not None else _configured_keys())
     store = TaskStore(ttl_s=task_ttl_s)
+    # 白鸽是否可用只在 /health 里如实报告，不影响启动（见模块 docstring）。
+    pigeonw_configured = pigeonw_client_factory is not None or bool(
+        os.environ.get("SLIDEX_PIGEONW_KEY", "").strip()
+    )
     # 按 key 的并发闸只作用于浏览器型/非 PX 求解：PX 已有 solver 内部
     # semaphore（SLIDEX_PX_CONCURRENCY），再叠一层会和它互相漂移。
     per_key_limit = env_int("SLIDEX_MAX_CONCURRENT_PER_KEY", 4, minimum=1)
@@ -570,7 +590,11 @@ def create_app(
     app = FastAPI(
         title="slidex captcha service",
         version="1.0.0",
-        description="Self-hosted CAPTCHA solving service: PX press-token (px_press) + GeeTest v3 + slider CDP attach (slider_cdp).",
+        description=(
+            "Self-hosted CAPTCHA solving service: PX press-token (px_press) + GeeTest v3 "
+            "+ slider CDP attach (slider_cdp) + token channel via pigeonw "
+            "(turnstile / cf_clearance)."
+        ),
         lifespan=lifespan,
     )
     app.state.registry = handler_registry
@@ -594,6 +618,9 @@ def create_app(
             # 冒烟把 7 个 401/422 计成求解失败的教训）
             "caller_error_24h": counters["caller_error_24h"],
             "types": list(handler_registry.canonical_types()),
+            # token 型通道（turnstile / cf_clearance）是否已配白鸽 key：false 时
+            # 这两个类型仍在 types 里，但任务会以 pigeonw_not_configured 失败。
+            "pigeonw_configured": pigeonw_configured,
         }
 
     @app.post("/v1/solve")

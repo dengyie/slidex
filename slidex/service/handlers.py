@@ -2,11 +2,15 @@
 
 ``px_press`` 是本次主线（需求单 §3.1/§3.3）；``geetest_v3`` 只为兼容
 打码站既有调用方保留——它转调 slidex 自己的 ``SliderSolver``（GeeTest
-provider），返回 cookies。两者都不在这里做 HTTP，纯 handler。
+provider），返回 cookies。``slider_cdp`` 附着调用方持有的外部浏览器解滑块。
+``turnstile`` / ``cf_clearance`` 是 token 型通道（0.16.19）：转调白鸽打码
+平台（``slidex.external.pigeonw``），纯 HTTP 透传、不开浏览器——白鸽 key 只
+存在于打码站服务端，调用方无需持有。
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urlsplit
@@ -14,6 +18,13 @@ from urllib.parse import quote, unquote, urlsplit
 from loguru import logger
 
 from slidex._env import env_bool, env_float
+from slidex.external.pigeonw import (
+    DEFAULT_BASE_URL,
+    PigeonwClient,
+    PigeonwError,
+    PigeonwSolveError,
+    PigeonwTimeoutError,
+)
 from slidex.px.models import PxPressResult, PxRequestError
 from slidex.px.solver import PxPressSolver
 
@@ -24,6 +35,8 @@ from .registry import HandlerFailure
 _PX_TYPE_ALIASES = ("px_press", "press", "pxcaptcha2", "px_captcha2", "px", "silent", "px_silent")
 _GEETEST_TYPE_ALIASES = ("geetest_v3", "geetest", "geetestv3", "gt3")
 _SLIDER_CDP_TYPE_ALIASES = ("slider_cdp",)
+_PIGEONW_TURNSTILE_TYPE_ALIASES = ("turnstile", "turnstile_token")
+_PIGEONW_CF_CLEARANCE_TYPE_ALIASES = ("cf_clearance", "cfclearance", "cloudflare_clearance")
 
 
 class PxPressHandler:
@@ -403,3 +416,219 @@ class SliderCdpHandler:
         # 让调用方能区分「凭什么判过」（哪个成功出口），排障时不必再翻服务端日志。
         return {"result": "success", "cookies": cookies or {},
                 "outcome": outcome or "unknown"}
+
+
+# ── 白鸽 token 型通道（turnstile / cf_clearance）─────────────────────────────
+#
+# 白鸽（cloudflare.pigeonw.com）是纯 HTTP 的 token 服务：提交 url+sitekey 建
+# 任务、轮询拿 token，全程没有活页面可附着，故不进 SliderSolver/provider
+# 体系。同出口铁律由调用方负责：token / cf_clearance 绑定解题出口 IP 与
+# User-Agent，payload 的 proxy 必须是调用方浏览器同出口的上游代理；打码站
+# 只做转调，并把实际解题 proxy 透出供调用方自检。
+
+# 白鸽轮询预算：平台单任务 timeout 上限 180s、服务硬预算 170s。client.solve
+# 跑在 to_thread 的工作线程里，wait_for 超时只是放弃等待、取消不了线程——
+# 预算必须先于硬预算到期（再留出单次请求的读超时），否则每次超时都会遗留
+# 一个仍在轮询的工作线程。
+_PIGEONW_DEFAULT_TIMEOUT_S = 150.0
+_PIGEONW_BUDGET_MARGIN_S = 20.0
+
+
+def _pigeonw_budget_s() -> float:
+    """白鸽轮询预算：``min(SLIDEX_PIGEONW_TIMEOUT, 服务硬预算 - 余量)``。"""
+    configured = env_float("SLIDEX_PIGEONW_TIMEOUT", _PIGEONW_DEFAULT_TIMEOUT_S, minimum=1.0)
+    # 与 app._HARD_SOLVE_BUDGET_S 同键同默认值（不 import，避免循环依赖）。
+    hard = env_float("SLIDEX_SOLVE_BUDGET", 170.0, minimum=1.0)
+    return max(1.0, min(configured, hard - _PIGEONW_BUDGET_MARGIN_S))
+
+
+def _is_http_url(value: str) -> bool:
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    return parts.scheme.lower() in {"http", "https"} and bool(parts.hostname)
+
+
+def _pigeonw_failure(exc: Exception) -> HandlerFailure:
+    """白鸽异常 → 统一失败信封（kind / retryable 语义见运维手册白鸽通道错误表）。
+
+    ``message`` 以平台的 ``errorCode`` 开头：v2 的 fail 信封只透出
+    ``"<kind>: <message>"`` 字符串，调用方据此分流（如 ``ERROR_PROXY_REQUIRED``
+    = 目标有整页 Cloudflare 验证，需带稳定 proxy 重提）。
+    """
+    if isinstance(exc, PigeonwTimeoutError):
+        return HandlerFailure(
+            kind="pigeonw_timeout",
+            message=f"no solution within budget: {exc}",
+            retryable=True,
+            code=codes.for_kind("pigeonw_timeout"),
+        )
+    if isinstance(exc, PigeonwSolveError):
+        error_code = exc.error_code or "ERROR_CAPTCHA_UNSOLVABLE"
+        return HandlerFailure(
+            kind="pigeonw_unsolvable",
+            message=f"{error_code}: {exc}",
+            retryable=True,  # 平台对明确失败不计费，换出口重试不亏
+            data={"pigeonw_error_code": error_code},
+        )
+    error_code = str(getattr(exc, "error_code", "") or "")
+    if error_code == "HTTP_401":
+        return HandlerFailure(
+            kind="pigeonw_not_configured",
+            message="pigeonw rejected the station key (HTTP 401): check SLIDEX_PIGEONW_KEY",
+            retryable=False,
+        )
+    if error_code in {"HTTP_402", "HTTP_403"}:
+        return HandlerFailure(
+            kind="pigeonw_http_error",
+            message=f"{error_code}: pigeonw quota/billing or key disabled (not retryable)",
+            retryable=False,
+        )
+    return HandlerFailure(
+        kind="pigeonw_http_error",
+        message=f"{error_code or 'NETWORK'}: pigeonw call failed ({exc})",
+        retryable=True,
+    )
+
+
+class PigeonwHandler:
+    """``turnstile``：把 url + sitekey (+ action/cdata/proxy) 交给白鸽换 token。"""
+
+    type_names: Sequence[str] = _PIGEONW_TURNSTILE_TYPE_ALIASES
+    kind = "turnstile"
+    needs_sitekey = True
+
+    def __init__(self, client_factory: Optional[Callable[[], Any]] = None) -> None:
+        self._factory = client_factory
+
+    def _make_client(self) -> Any:
+        if self._factory is not None:
+            return self._factory()
+        # key 惰性读取：env 缺失不阻塞服务启动，任务到达时确定性失败。
+        key = os.environ.get("SLIDEX_PIGEONW_KEY", "").strip()
+        if not key:
+            raise HandlerFailure(
+                kind="pigeonw_not_configured",
+                message="SLIDEX_PIGEONW_KEY is not set on this station",
+                retryable=False,
+            )
+        base = os.environ.get("SLIDEX_PIGEONW_BASE", "").strip() or DEFAULT_BASE_URL
+        return PigeonwClient(key, base_url=base, timeout_s=_pigeonw_budget_s())
+
+    def _request_args(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        url = str(
+            payload.get("url") or payload.get("websiteURL") or payload.get("website_url") or ""
+        ).strip()
+        if not _is_http_url(url):
+            raise HandlerFailure.bad_request(f"url (http/https) is required for {self.kind}")
+        sitekey = str(
+            payload.get("sitekey") or payload.get("siteKey") or payload.get("websiteKey") or ""
+        ).strip()
+        if self.needs_sitekey and not sitekey:
+            raise HandlerFailure.bad_request("sitekey is required for turnstile")
+        raw_proxy = payload.get("proxy")
+        proxy = _proxy_url(raw_proxy)
+        if raw_proxy and not proxy:
+            # 静默丢弃 proxy 会让任务落到节点默认出口，cf_clearance 必然不可用
+            # 且难以归因——创建时即 422。
+            raise HandlerFailure.bad_request(
+                "proxy must be a URL string or {host, port[, type, login, password]}"
+            )
+        timeout = payload.get("timeout")
+        try:
+            # 调用方预算（秒）：调用方等多久，站里就只等多久——否则调用方已经放弃，
+            # 站里还在轮询，白鸽事后解出照样计费。0 / 缺省 = 用站内预算。
+            timeout_s = float(timeout) if timeout not in (None, "", 0, "0") else 0.0
+        except (TypeError, ValueError):
+            raise HandlerFailure.bad_request("timeout must be a number of seconds") from None
+        if timeout_s < 0:
+            raise HandlerFailure.bad_request("timeout must be a number of seconds")
+        return {
+            "url": url,
+            "sitekey": sitekey,
+            "proxy": proxy or "",
+            "timeout_s": timeout_s,
+            "action": str(payload.get("action") or "").strip(),
+            "cdata": str(payload.get("cdata") or "").strip(),
+        }
+
+    def validate(self, payload: Mapping[str, Any]) -> None:
+        """创建任务时就校验参数，别让错误拖到轮询才暴露。"""
+        self._request_args(payload)
+
+    async def solve(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        args = self._request_args(payload)
+        client = self._make_client()
+        budget = _pigeonw_budget_s()
+        if args["timeout_s"] > 0:
+            budget = max(1.0, min(budget, args["timeout_s"]))
+        try:
+            # PigeonwClient.solve 是同步阻塞（stdlib urllib 轮询），放线程池，
+            # 不卡事件循环。
+            solution = await asyncio.to_thread(
+                client.solve, args["url"], args["sitekey"],
+                kind=self.kind, action=args["action"], cdata=args["cdata"],
+                proxy=args["proxy"], task_timeout=int(budget), timeout_s=budget,
+            )
+        except HandlerFailure:
+            raise
+        except Exception as exc:
+            failure = _pigeonw_failure(exc)
+            logger.warning(f"service: pigeonw {self.kind} failed: {failure}")
+            raise failure from None
+        data = self._to_data(solution, args["proxy"])
+        logger.info(
+            f"service: pigeonw {self.kind} solved host={urlsplit(args['url']).hostname} "
+            f"elapsed={data.get('elapsed_time', 0):.1f}s proxy={'yes' if args['proxy'] else 'node-default'}"
+        )
+        return data
+
+    def _to_data(self, solution: Any, proxy: str) -> Dict[str, Any]:
+        token = str(getattr(solution, "token", "") or "")
+        if not token:
+            raise HandlerFailure(
+                kind="pigeonw_http_error",
+                message="EMPTY_SOLUTION: pigeonw returned no token",
+                retryable=True,
+            )
+        data: Dict[str, Any] = {
+            "result": "success",
+            "token": token,
+            "userAgent": str(getattr(solution, "user_agent", "") or ""),
+            "method": str(getattr(solution, "method", "") or self.kind),
+            "elapsed_time": float(getattr(solution, "elapsed_time", 0.0) or 0.0),
+        }
+        if proxy:
+            data["proxy"] = proxy
+        return data
+
+
+class PigeonwCfClearanceHandler(PigeonwHandler):
+    """``cf_clearance``：换 Cloudflare 质询页的 clearance Cookie（绑定出口 IP + UA）。
+
+    与 turnstile 必须是两个实例——``HandlerRegistry.canonical_types()`` 每个
+    handler 只出一个名字，``/health`` 的 types 才会同时列出两种类型。
+    """
+
+    type_names: Sequence[str] = _PIGEONW_CF_CLEARANCE_TYPE_ALIASES
+    kind = "cf_clearance"
+    needs_sitekey = False
+
+    def _to_data(self, solution: Any, proxy: str) -> Dict[str, Any]:
+        value = str(getattr(solution, "cookie_value", "") or "")
+        if not value:
+            raise HandlerFailure(
+                kind="pigeonw_http_error",
+                message="EMPTY_SOLUTION: pigeonw returned no cf_clearance cookie",
+                retryable=True,
+            )
+        name = str(getattr(solution, "cookie_name", "") or "cf_clearance")
+        return {
+            "result": "success",
+            "cookies": {name: value},
+            "cf_clearance": value,
+            "userAgent": str(getattr(solution, "user_agent", "") or ""),
+            "proxy": str(getattr(solution, "proxy", "") or "") or proxy,
+            "elapsed_time": float(getattr(solution, "elapsed_time", 0.0) or 0.0),
+        }

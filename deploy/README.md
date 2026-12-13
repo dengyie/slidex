@@ -104,7 +104,7 @@ sudo /opt/slidex-captcha/.venv/bin/python -m playwright install chromium-headles
 | 工具 | 用途 |
 |------|------|
 | `deploy/check/deep_check.py` | 23 项验收：契约边界/上下文卫生/代理铁律/并发隔离/资源泄漏 |
-| `GET /health` | `{ok, active_tasks, done_24h, fail_24h, caller_error_24h, types}`（caller_error_24h = 401/4xx 调用方配置错误，单列不进 fail_24h） |
+| `GET /health` | `{ok, active_tasks, done_24h, fail_24h, caller_error_24h, types, pigeonw_configured}`（caller_error_24h = 401/4xx 调用方配置错误，单列不进 fail_24h；pigeonw_configured = 是否已配白鸽 key） |
 
 curl 冒烟（以现役主机 mesh-huawei 为例，gz-cvm 已于 2026-11-10 到期退役）：
 
@@ -155,6 +155,18 @@ curl -s http://10.144.144.9:8077/v1/solve -H "Authorization: Bearer $KEY" \
   任意 host:port）；请求体超 `SLIDEX_MAX_BODY_BYTES`（默认 1MB）回 413；每个 key 的
   非 PX 并发超 `SLIDEX_MAX_CONCURRENT_PER_KEY`（默认 4）立即回 503 `code=1004`
   让调用方换实例，不在服务端排队。
+- **token 型通道（0.16.19：`turnstile` / `cf_clearance`）**：转调白鸽打码平台
+  （`slidex.external.pigeonw`），纯 HTTP、不开浏览器。白鸽 key 只在服务端
+  `SLIDEX_PIGEONW_KEY`（`/etc/slidex-captcha.env`，0600）；留空不影响启动，任务到达
+  即 `pigeonw_not_configured`（不可重试），`/health` 的 `pigeonw_configured` 报 false。
+  调用方 payload：`{"type":"turnstile","url":"https://…","sitekey":"0x4AAAA…"
+  [,"action","cdata","proxy"]}` / `{"type":"cf_clearance","url":"https://…"[,"proxy"]}`。
+  **同出口铁律**：token 与 cf_clearance 绑定解题出口 IP（+ UA）——`proxy` 必须是
+  调用方浏览器同出口的上游代理（URL 串或 `{host,port[,type,login,password]}`），
+  成功响应原样透出实际解题 `proxy` 与 `userAgent` 供调用方自检。失败 kind：
+  `pigeonw_not_configured`（false）/ `pigeonw_timeout`（1002，true）/
+  `pigeonw_unsolvable`（true，message 以平台 errorCode 开头，如
+  `ERROR_PROXY_REQUIRED`）/ `pigeonw_http_error`（402/403 为 false，其余 true）。
 - **磁盘**：wheel 安装只占 ~1M，但整台机磁盘紧张时先清
   `journalctl --vacuum-size=100M` 与浏览器缓存。
 - **日志**：`journalctl -u slidex-captcha -f`；只出 token 前缀与长度，
