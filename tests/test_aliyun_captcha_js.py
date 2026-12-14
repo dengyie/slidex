@@ -1265,3 +1265,170 @@ class TestViewportOverflowGuard:
 
         provider._challenge_scope = _NoKnob()
         assert await provider._ensure_knob_visible(_Page()) is None
+
+
+# ── 滑到底（scale）形态分派（2026-12-15 agentrouter 登录墙取证）────────────
+# 智能验证同一 SDK 有拼图/滑到底两形态：agentrouter 登录墙 track 280/knob 40
+# 无 piece img；locate 硬编码 jigsaw → mixin 抠图必炸 → manual_wait 烧满预算。
+# scale 分派后 mixin 走满行程分支（travel=track−knob），perform_slide 1:1 直发。
+
+
+class _ScaleFakeTarget:
+    """滑到底形态 target：knob/track 可见，无任何拼图块图。"""
+
+    def __init__(self, track_w=280, knob_w=40):
+        self._track_w = track_w
+        self._knob_w = knob_w
+
+    async def wait_for_selector(self, selector, timeout=0):
+        if selector == _KNOB:
+            return _FakeEl({"width": self._knob_w, "height": self._knob_w})
+        raise TimeoutError(f"waiting for {selector} to be visible")
+
+    async def query_selector(self, selector):
+        if selector == _TRACK:
+            return _FakeEl({"width": self._track_w, "height": 40})
+        return None  # bg/piece img 一律无
+
+    async def evaluate(self, js):
+        return None
+
+    async def wait_for_timeout(self, ms):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_scale_shape_dispatched_when_no_piece_img():
+    """无拼图块图 → slider_type=scale；track_width_px=轨道−knob（满行程）。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    provider._challenge_scope = _ScaleFakeTarget(track_w=280, knob_w=40)
+
+    elements = await provider.locate_elements(page=None)
+
+    assert elements.metadata["slider_type"] == "scale"
+    assert elements.piece_img is None
+    assert elements.track_width_px == 240  # 280 - 40
+
+
+@pytest.mark.asyncio
+async def test_jigsaw_shape_keeps_original_type_when_piece_present():
+    """拼图形态（piece 在）→ 仍标 jigsaw-captcha-js，z.ai 行为零变化。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    target = _ScaleFakeTarget()
+    # 注入 piece img：query_selector 对 _PIECE_IMG 返回元素
+    orig_query = target.query_selector
+
+    async def with_piece(selector):
+        from slidex.providers.aliyun_captcha_js import _PIECE_IMG
+
+        if selector == _PIECE_IMG:
+            return _FakeEl({"width": 52, "height": 200})
+        return await orig_query(selector)
+
+    target.query_selector = with_piece
+    provider._challenge_scope = target
+
+    elements = await provider.locate_elements(page=None)
+
+    assert elements.metadata["slider_type"] == "jigsaw-captcha-js"
+    assert elements.piece_img is not None
+
+
+def test_perform_slide_scale_target_is_one_to_one():
+    """scale 形态 target=min(travel, track) 满行程 1:1，不走二次反解。
+
+    travel=240、轨迹终点 236（录制距离 236）→ 重定标终点必须恰为 240
+    （拼图反解会把 240 的 gap 映射到 ≠240 的 knob 目标，必然拖不满）。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    elements = mock.Mock()
+    elements.metadata = {"slider_type": "scale"}
+    elements.track_width_px = 240
+    elements.slider_btn = mock.Mock()
+    elements.slider_btn.bounding_box = mock.AsyncMock(
+        return_value={"width": 40, "height": 40, "x": 10, "y": 100}
+    )
+
+    # 直接测 perform_slide 的目标计算段：提取其行为等价式——
+    # 通过替换 _rescale_points 捕获 target 入参
+    captured = {}
+
+    def fake_rescale(points, gap_x, target, source_distance):
+        captured["gap_x"] = gap_x
+        captured["target"] = target
+        return [(float(target), 0.0, 0)]
+
+    trajectory = [(0, 0, 100), (236, 2, 20)]  # 终点 236（录制距离）
+    with mock.patch.object(provider, "_rescale_points", side_effect=fake_rescale), \
+         mock.patch.object(provider, "bind_response_listener"), \
+         mock.patch.object(provider, "_ensure_observer", new=mock.AsyncMock()):
+        import asyncio
+
+        async def run():
+            await provider.perform_slide(
+                page=None, elements=elements, gap_x=240, trajectory=trajectory,
+                cdp_session=_FakeCdpSession(),
+            )
+
+        asyncio.run(run())
+
+    assert captured["target"] == 240.0, "scale 必须满行程 1:1"
+    assert captured["gap_x"] == 240.0
+
+
+class _FakeCdpSession:
+    """CDP 会话替身：send 吞掉任意指令（build_drag_events 流水线派发用）。"""
+
+    async def send(self, method, params=None):
+        return {}
+
+
+def test_perform_slide_jigsaw_target_still_inverse_solved():
+    """拼图形态 target 仍走 _knob_target 二次反解（回归守卫）。"""
+    from slidex.providers.aliyun_captcha_js import AliyunCaptchaJsProvider
+
+    provider = AliyunCaptchaJsProvider()
+    elements = mock.Mock()
+    elements.metadata = {"slider_type": "jigsaw-captcha-js"}
+    elements.track_width_px = 260
+    elements.slider_btn = mock.Mock()
+    elements.slider_btn.bounding_box = mock.AsyncMock(
+        return_value={"width": 40, "height": 40, "x": 10, "y": 100}
+    )
+
+    captured = {}
+
+    def fake_rescale(points, gap_x, target, source_distance):
+        captured["target"] = target
+        return [(float(target), 0.0, 0)]
+
+    # _knob_target 用 _last_bx0 与 metadata 尺寸链：给可控假值
+    provider._last_bx0 = 2.0
+    meta = {"bg_nat_w": 296.0, "bg_box_w": 300.0, "piece_nat_w": 52.0, "piece_box_w": 52.0}
+    elements.metadata = {"slider_type": "jigsaw-captcha-js", **meta}
+    expected = min(
+        max(0.0, aliyun_jigsaw_knob_for_piece(240.0 * (300.0 / 296.0) - 2.0)),
+        260.0,
+    )
+
+    with mock.patch.object(provider, "_rescale_points", side_effect=fake_rescale), \
+         mock.patch.object(provider, "bind_response_listener"), \
+         mock.patch.object(provider, "_ensure_observer", new=mock.AsyncMock()):
+        import asyncio
+
+        async def run():
+            await provider.perform_slide(
+                page=None, elements=elements, gap_x=240,
+                trajectory=[(0, 0, 100), (240, 2, 20)], cdp_session=_FakeCdpSession(),
+            )
+
+        asyncio.run(run())
+
+    assert captured["target"] == pytest.approx(expected, abs=0.01), (
+        "拼图形态必须仍走二次反解"
+    )

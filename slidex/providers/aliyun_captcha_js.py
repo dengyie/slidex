@@ -1,10 +1,17 @@
-"""AliyunCaptcha.js 2.0 智能验证拼图 Provider（z.ai 系站点实测，全链路内化）
+"""AliyunCaptcha.js 2.0 智能验证 Provider——拼图（z.ai 系实测）+ 滑到底（scale）
 
 与经典 AWSC nc 滑块（`aliyun.py`，`nc_1_*` DOM / scale 条 / /slide 校验包）是
-**两个不同产品**：本 provider 面向新一代 `AliyunCaptcha.js` SDK 的弹窗拼图——
+**两个不同产品**：本 provider 面向新一代 `AliyunCaptcha.js` SDK 的弹窗——
 DOM 前缀 `aliyunCaptcha-*`（window-popup / sliding-slider / img / puzzle），
 成功产物是回调里的 `captchaVerifyParam`（而非 cookie），典型部署为
 z.ai / zchat.z.ai 登录（场景 1nl1cfkp）。
+
+0.16.20 起**双形态分派**（`slider_type` metadata）：
+- `jigsaw-captcha-js`（弹窗里有拼图块图，z.ai）：原二次反解链不变；
+- `scale`（无拼图块图 = 「按住滑块拖到最右边」，agentrouter 登录墙实锤
+  track 280/knob 40）：mixin scale 分支满行程直拖，无抠图无反解——此前
+  被硬编码 jigsaw 错标，抠图必炸 `bg/piece image extraction failed` →
+  落 manual_wait 烧满预算（2026-12-15 生产取证三次复现）。
 
 内化 2026-11-02 z.ai 实测（真渲染浏览器端到端拿 param，两次独立标定）：
 
@@ -647,6 +654,14 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         knob_width_px = int(knob_box["width"]) if knob_box else 40
         self._challenge_scope = used or self._challenge_scope
 
+        # 0.16.20：滑到底（scale）形态分派——智能验证同一 SDK 有拼图/滑到底
+        # 两种形态（z.ai 拼图、agentrouter 登录墙滑到底实锤：track 280/knob
+        # 40、无 piece img）。判据与经典 aliyun.py 同源：无拼图块图 → scale
+        # （"拖到最右边"没有缺口，抠图必炸 bg/piece extraction failed）。
+        # scale 走 mixin 满行程分支（travel=轨道−knob，手势库直发），拼图
+        # 走原二次反解链，z.ai 形态行为不变。
+        slider_type = "jigsaw-captcha-js" if piece_img is not None else "scale"
+
         return ProviderElements(
             slider_btn=knob,
             slider_track=track,
@@ -656,7 +671,7 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
             track_width_px=max(1, track_width_px - knob_width_px),
             metadata={
                 "in_iframe": used is not None and used is not page,
-                "slider_type": "jigsaw-captcha-js",
+                "slider_type": slider_type,
                 "knob_width_px": knob_width_px,
             },
         )
@@ -1012,13 +1027,24 @@ class AliyunCaptchaJsProvider(CaptchaProvider):
         gap_used = float(gap_x)
         if self._last_gap_x is not None and abs(self._last_gap_x - gap_used) <= 1.0:
             gap_used = self._last_gap_x  # mixin 截断前的 float 精度
-        target = self._knob_target(gap_used, elements)
-        points = self._rescale_points(trajectory, gap_used, target, source_distance)
-        logger.info(
-            f"[aliyun-captcha-js] gap_x={gap_used:.1f}px (src={source_distance if source_distance else '—'}) "
-            f"→ knob target={target:.1f}px "
-            f"(二次反解, points={len(points)}, 终点={points[-1][0]:.1f})"
-        )
+        # 0.16.20：scale 型（滑到底）1:1 直发——travel 已是轨道−knob 满行程
+        # （mixin scale 分支按 bounding box 算），无缺口无二次几何；只有拼图
+        # 形态才走 _knob_target 的压痕→行程反解。
+        if (elements.metadata or {}).get("slider_type") == "scale":
+            target = min(gap_used, float(elements.track_width_px))
+            points = self._rescale_points(trajectory, gap_used, target, source_distance)
+            logger.info(
+                f"[aliyun-captcha-js] scale travel={target:.1f}px (src={source_distance if source_distance else '—'}) "
+                f"(满行程 1:1, points={len(points)}, 终点={points[-1][0]:.1f})"
+            )
+        else:
+            target = self._knob_target(gap_used, elements)
+            points = self._rescale_points(trajectory, gap_used, target, source_distance)
+            logger.info(
+                f"[aliyun-captcha-js] gap_x={gap_used:.1f}px (src={source_distance if source_distance else '—'}) "
+                f"→ knob target={target:.1f}px "
+                f"(二次反解, points={len(points)}, 终点={points[-1][0]:.1f})"
+            )
 
         knob_box = await elements.slider_btn.bounding_box()
         if not knob_box:

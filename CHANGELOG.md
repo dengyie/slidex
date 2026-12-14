@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.16.20] - 2026-12-15
+
+aliyun-captcha-js provider 双形态分派：补滑到底（scale）形态。2026-12-15 daily-checkin
+runner 经 slider_cdp 附着解 agentrouter 登录墙（「访问验证」+ AliyunCaptcha.js 滑到底）
+三次同因失败取证：provider 被正确选中、元素定位成功（track 280/knob 40），但 locate
+硬编码 `slider_type: "jigsaw-captcha-js"` → mixin 走拼图链 → 抠图必炸
+`aliyunCaptcha bg/piece image extraction failed`（滑到底根本没有拼图块图）→ 落
+manual_wait 等人工烧满 142s 预算 → code=1001。
+
+### Fixed
+
+- **`AliyunCaptchaJsProvider.locate_elements` 形态分派**：无拼图块图
+  （`piece_img is None`）→ `slider_type="scale"`，判据与经典 `aliyun.py`
+  同源（「没有拼图块图」即 scale，见其 `_SCALE_TEXT` 注释）。z.ai 拼图形态
+  （piece 恒在）行为零变化。
+- **`perform_slide` scale 分支**：`slider_type == "scale"` 时 target =
+  min(travel, track_width_px) 满行程 1:1 直发，跳过 `_knob_target` 压痕→行程
+  二次反解（那是拼图缺口几何）。轨迹仍走 `_rescale_points`（终点对齐满行程）
+  与人类轨迹池手势库，判定链（observer / 校验包 / 文案条三通道）形态无关原样复用。
+
 ## [0.16.19] - 2026-12-13
 
 打码站服务化白鸽 token 型通道：`turnstile` / `cf_clearance` 两个新打码类型。0.12.0 的
