@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.16.21] - 2026-12-16
+
+白鸽通道对齐官方文档深查修复（对照 2026-12-16 实时抓取的
+cloudflare.pigeonw.com/docs，四域：响应字段 / 超时契约 / 轮询容错 / 代理约束）。
+
+### Fixed
+
+- **组合计费响应字段不再丢弃（F1）**：前置 Cloudflare 验证场景下平台随 token
+  一并回传 `cf_clearance` + `user_agent`（snake_case）且计 2 单位。原
+  `TurnstileSolution.from_solution` 只读 camelCase `userAgent`（recaptcha 族
+  契约），组合响应的 UA 与 cookie 全部落空。现双形态兼容读取，`cf_clearance`
+  （dict 或裸 str）与 `billing_units` 落入 solution；service 层成功信封按
+  additive-only 追加 `cf_clearance` 键（非空才加，普通响应信封零变化）。
+- **task_timeout 钳制到平台合法区间（F2）**：平台 `timeout` 仅接受 10–180s，
+  原直接 `int(budget)` 传透，调用方超短预算（<10s）会被平台拒单。现
+  `_pigeonw_task_timeout_s` 钳到 [10, 180]；调用方自身超时语义不变（客户端
+  timeout_s 仍按调用方值，仅平台侧 task_timeout 下限抬到 10）。
+- **轮询读阶段连接级异常纳入容错（F3）**：`_get_json` 原只包 URLError /
+  TimeoutError，`http.client.HTTPException`（如 `RemoteDisconnected`）与裸
+  `ConnectionError` 会把可重试的瞬时抖动升级成致命失败，违反轮询容错契约
+  （仅 401/402/403 与 errorId=1 fatal）。现统一包为
+  `HTTP_CONNECTION` 错误码走既有容忍路径。
+- **cf_clearance 拒绝 socks 代理（F4）**：官方文档明确 cf_clearance 不支持
+  socks5（推荐 HTTP 代理）。原 socks5/socks5h 一路透传到平台才失败，浪费
+  一个计费单。现 service 层建任务即拒（422），不产生平台调用。
+- **billing_units 可观测（F5）**：成功日志追加 `units=`，组合计费（2 单位）
+  一眼可辨，对账不再靠平台后台倒推。
+
+### Tests
+
+- 新增 12 个回归：组合计费 snake_case UA + clearance（dict/裸 str 双形态）、
+  recaptcha camelCase 不回退、轮询连接重置容忍、service 组合信封透传、
+  普通（非组合）响应信封无 cf_clearance 键、task_timeout 钳制（下限/客户端
+  观感）、cf_clearance socks 拒绝（socks5 URL/dict/socks5h × 3）、http 代理
+  放行。既有 `test_cf_clearance_returns_cookie_user_agent_and_proxy` 夹具从
+  socks5h 纠正为 http（旧夹具编码了与官方文档相悖的行为）。
+
 ## [0.16.20] - 2026-12-15
 
 aliyun-captcha-js provider 双形态分派：补滑到底（scale）形态。2026-12-15 daily-checkin

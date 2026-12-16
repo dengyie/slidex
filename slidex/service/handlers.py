@@ -433,6 +433,14 @@ class SliderCdpHandler:
 _PIGEONW_DEFAULT_TIMEOUT_S = 150.0
 _PIGEONW_BUDGET_MARGIN_S = 20.0
 
+# 平台任务级 timeout 的合法带（官方接口文档：10–180 秒）。越界提交会被平台
+# 按业务错误（ERROR_WRONG_PAGEURL 类）拒掉，站端若照原样透传，会被归为
+# pigeonw_unsolvable（retryable）——调用方同参重试永远同样失败。先钳进合法
+# 带再透传：钳低只比调用方预算多留几秒（站内 wait_for 仍按调用方预算先放弃，
+# 不改变调用方等待语义），钳高在当前预算推导下不可达，纯防御。
+_PIGEONW_TASK_TIMEOUT_MIN_S = 10
+_PIGEONW_TASK_TIMEOUT_MAX_S = 180
+
 
 def _pigeonw_budget_s() -> float:
     """白鸽轮询预算：``min(SLIDEX_PIGEONW_TIMEOUT, 服务硬预算 - 余量)``。"""
@@ -440,6 +448,11 @@ def _pigeonw_budget_s() -> float:
     # 与 app._HARD_SOLVE_BUDGET_S 同键同默认值（不 import，避免循环依赖）。
     hard = env_float("SLIDEX_SOLVE_BUDGET", 170.0, minimum=1.0)
     return max(1.0, min(configured, hard - _PIGEONW_BUDGET_MARGIN_S))
+
+
+def _pigeonw_task_timeout_s(budget: float) -> int:
+    """平台任务级 timeout：钳进 10–180 秒合法带，避免越界被平台业务拒绝。"""
+    return min(_PIGEONW_TASK_TIMEOUT_MAX_S, max(_PIGEONW_TASK_TIMEOUT_MIN_S, int(budget)))
 
 
 def _is_http_url(value: str) -> bool:
@@ -535,6 +548,15 @@ class PigeonwHandler:
             raise HandlerFailure.bad_request(
                 "proxy must be a URL string or {host, port[, type, login, password]}"
             )
+        if self.kind == "cf_clearance" and proxy:
+            # 官方接口文档明确：clearance 目前建议 HTTP 代理、不支持 socks5——
+            # 放行必然 ERROR_CF_CLEARANCE_FAILED（不扣费但重试同果难归因），
+            # 参数错误在创建时就挡掉。
+            scheme = (urlsplit(proxy).scheme or "http").lower()
+            if scheme.startswith("socks"):
+                raise HandlerFailure.bad_request(
+                    "cf_clearance proxy must be http/https (pigeonw does not support socks5)"
+                )
         timeout = payload.get("timeout")
         try:
             # 调用方预算（秒）：调用方等多久，站里就只等多久——否则调用方已经放弃，
@@ -569,7 +591,8 @@ class PigeonwHandler:
             solution = await asyncio.to_thread(
                 client.solve, args["url"], args["sitekey"],
                 kind=self.kind, action=args["action"], cdata=args["cdata"],
-                proxy=args["proxy"], task_timeout=int(budget), timeout_s=budget,
+                proxy=args["proxy"], task_timeout=_pigeonw_task_timeout_s(budget),
+                timeout_s=budget,
             )
         except HandlerFailure:
             raise
@@ -580,7 +603,9 @@ class PigeonwHandler:
         data = self._to_data(solution, args["proxy"])
         logger.info(
             f"service: pigeonw {self.kind} solved host={urlsplit(args['url']).hostname} "
-            f"elapsed={data.get('elapsed_time', 0):.1f}s proxy={'yes' if args['proxy'] else 'node-default'}"
+            f"elapsed={data.get('elapsed_time', 0):.1f}s "
+            f"units={getattr(solution, 'billing_units', 1)} "
+            f"proxy={'yes' if args['proxy'] else 'node-default'}"
         )
         return data
 
@@ -599,6 +624,12 @@ class PigeonwHandler:
             "method": str(getattr(solution, "method", "") or self.kind),
             "elapsed_time": float(getattr(solution, "elapsed_time", 0.0) or 0.0),
         }
+        clearance = str(getattr(solution, "cf_clearance", "") or "")
+        if clearance:
+            # 组合计费响应（整页 CF 前置 clearance）随附的 cookie：只增不改，
+            # 老调用方忽略未知键。cookie 绑定解题出口 IP + userAgent，调用方
+            # 须同出口同 UA 使用。
+            data["cf_clearance"] = clearance
         if proxy:
             data["proxy"] = proxy
         return data

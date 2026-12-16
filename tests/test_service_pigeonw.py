@@ -237,7 +237,7 @@ def test_cf_clearance_returns_cookie_user_agent_and_proxy():
     ))
     response = _client(fake).post("/v1/solve", json={
         "type": "cf_clearance", "url": "https://example.com/profile",
-        "proxy": "socks5h://user:pass@proxy.example:1080",
+        "proxy": "http://user:pass@proxy.example:8080",
     }, headers=_AUTH)
     body = response.json()
     assert body["code"] == codes.OK
@@ -246,12 +246,12 @@ def test_cf_clearance_returns_cookie_user_agent_and_proxy():
         "cookies": {"cf_clearance": "clr-1"},
         "cf_clearance": "clr-1",
         "userAgent": "Mozilla/5.0 solver",
-        "proxy": "socks5h://user:pass@proxy.example:1080",
+        "proxy": "http://user:pass@proxy.example:8080",
         "elapsed_time": 12.5,
     }
     (call,) = fake.calls
     assert call["kind"] == "cf_clearance" and call["sitekey"] == ""
-    assert call["proxy"] == "socks5h://user:pass@proxy.example:1080"
+    assert call["proxy"] == "http://user:pass@proxy.example:8080"
 
 
 def test_cf_clearance_prefers_platform_reported_proxy():
@@ -407,3 +407,92 @@ def test_budget_is_capped_by_service_hard_budget(monkeypatch):
     monkeypatch.delenv("SLIDEX_PIGEONW_TIMEOUT")
     monkeypatch.delenv("SLIDEX_SOLVE_BUDGET")
     assert service_handlers._pigeonw_budget_s() == service_handlers._PIGEONW_DEFAULT_TIMEOUT_S
+
+
+# ────────────────────── 组合计费 / 平台 timeout 钳制 / socks 拒绝 ──────────────────────
+
+
+def test_turnstile_combined_response_surfaces_clearance_and_user_agent():
+    """组合计费（整页 CF 前置 clearance）：snake UA + clearance cookie 进信封。
+
+    官方文档：组合成功「同时返回 token、cf_clearance 和 user_agent」——此前
+    UA 恒空、cookie 被丢，调用方无法满足同出口铁律。
+    """
+    fake = _FakePigeonw(TurnstileSolution(
+        token="0.combo", user_agent="Mozilla/5.0 combo", cf_clearance="clr-7",
+        billing_units=2,
+    ))
+    data = _client(fake).post("/v1/solve", json=_TURNSTILE_BODY, headers=_AUTH).json()["data"]
+    assert data["token"] == "0.combo"
+    assert data["userAgent"] == "Mozilla/5.0 combo"
+    assert data["cf_clearance"] == "clr-7"
+
+
+def test_turnstile_plain_response_has_no_clearance_key():
+    """普通响应信封不含 cf_clearance 键（只增不改：无值不占位）。"""
+    fake = _FakePigeonw(TurnstileSolution(token="0.plain", user_agent="UA"))
+    data = _client(fake).post("/v1/solve", json=_TURNSTILE_BODY, headers=_AUTH).json()["data"]
+    assert "cf_clearance" not in data
+
+
+def test_task_timeout_clamped_to_platform_range(monkeypatch):
+    """平台任务级 timeout 合法带 10–180s：越界预算先钳制再透传。"""
+    monkeypatch.setenv("SLIDEX_SOLVE_BUDGET", "300")
+    monkeypatch.setenv("SLIDEX_PIGEONW_TIMEOUT", "300")
+    assert service_handlers._pigeonw_task_timeout_s(
+        service_handlers._pigeonw_budget_s()
+    ) == service_handlers._PIGEONW_TASK_TIMEOUT_MAX_S
+    monkeypatch.setenv("SLIDEX_PIGEONW_TIMEOUT", "5")
+    assert service_handlers._pigeonw_task_timeout_s(
+        service_handlers._pigeonw_budget_s()
+    ) == service_handlers._PIGEONW_TASK_TIMEOUT_MIN_S
+    monkeypatch.delenv("SLIDEX_SOLVE_BUDGET")
+    monkeypatch.delenv("SLIDEX_PIGEONW_TIMEOUT")
+    # 默认预算（150）在合法带内，钳制恒等——本地预算与平台 timeout 同值语义不变
+    assert service_handlers._pigeonw_task_timeout_s(
+        service_handlers._pigeonw_budget_s()
+    ) == int(service_handlers._PIGEONW_DEFAULT_TIMEOUT_S)
+
+
+def test_client_receives_clamped_task_timeout(monkeypatch):
+    """caller timeout=5 → 站内预算 5s（wait_for 先放弃），平台任务 timeout 钳到 10s。"""
+    fake = _FakePigeonw(TurnstileSolution(token="tok", user_agent="UA"))
+    response = _client(fake).post("/v1/solve", json={
+        **_TURNSTILE_BODY, "timeout": 5,
+    }, headers=_AUTH)
+    assert response.json()["code"] == codes.OK
+    (call,) = fake.calls
+    assert call["timeout_s"] == 5.0
+    assert call["task_timeout"] == service_handlers._PIGEONW_TASK_TIMEOUT_MIN_S
+
+
+@pytest.mark.parametrize("proxy", [
+    "socks5://u:p@10.0.0.1:1080",
+    {"host": "10.0.0.1", "port": 1080, "type": "socks5"},
+    {"host": "10.0.0.1", "port": 1080, "type": "socks5h"},
+])
+def test_cf_clearance_rejects_socks_proxy_at_create(proxy):
+    """平台不支持 socks5 clearance（官方文档）：创建即 422，不建任务不扣额度。"""
+    fake = _FakePigeonw(CfClearanceSolution(cookie_value="clr"))
+    client = _client(fake)
+    body = {"type": "cf_clearance", "url": "https://example.com/", "proxy": proxy}
+    v1 = client.post("/v1/solve", json=body, headers=_AUTH)
+    assert v1.status_code == 422 and v1.json()["code"] == codes.INVALID_REQUEST
+    assert "socks5" in v1.json()["msg"]
+    v2 = client.post("/v2/tasks/", json={**body, "captchaType": "cf_clearance"}, headers=_AUTH)
+    assert v2.status_code == 422
+    assert fake.calls == []
+    health = _health(client)
+    assert health["caller_error_24h"] == 2 and health["fail_24h"] == 0
+
+
+def test_cf_clearance_accepts_http_proxy():
+    """http(s) 代理不受 socks 拒绝影响（回归防线）。"""
+    fake = _FakePigeonw(CfClearanceSolution(cookie_value="clr-http", proxy="http://10.0.0.1:3128"))
+    response = _client(fake).post("/v1/solve", json={
+        "type": "cf_clearance", "url": "https://example.com/",
+        "proxy": "http://u:p@10.0.0.1:3128",
+    }, headers=_AUTH)
+    assert response.status_code == 200 and response.json()["code"] == codes.OK
+    (call,) = fake.calls
+    assert call["proxy"] == "http://u:p@10.0.0.1:3128"

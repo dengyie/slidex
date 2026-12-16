@@ -30,6 +30,7 @@ psutil），不为单次 HTTP 调用引入 httpx/aiohttp（与 ``slidex.ocr.llm`
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -99,25 +100,49 @@ class PigeonwTimeoutError(PigeonwError):
 
 @dataclass
 class TurnstileSolution:
-    """token 型任务结果。recaptcha 族与 turnstile 同构（多 userAgent/method）。"""
+    """token 型任务结果。recaptcha 族与 turnstile 同构（多 userAgent/method）。
+
+    组合计费（目标有整页 CF 验证时平台先取 clearance 再解原验证码，成功扣
+    2 次）的响应会随附 ``cf_clearance`` cookie 与 ``user_agent``（官方文档
+    两处键名不同：recaptcha 族为 camelCase ``userAgent``，组合随附为
+    snake_case ``user_agent``）——兼容两种拼写，clearance 值随 token 一起带
+    回（绑定解题出口 IP + UA，调用方须同出口使用，否则 403）。
+    """
 
     token: str
     user_agent: str = ""
     method: str = ""
     elapsed_time: float = 0.0
     task_id: str = ""
+    # 组合计费响应随附的 clearance cookie 值；普通响应为空串。
+    cf_clearance: str = ""
+    # 本次成功消耗的计费单元（普通 1 / 组合 2）；平台缺失该字段按 1 计。
+    billing_units: int = 1
 
     @classmethod
     def from_solution(
-        cls, solution: Dict[str, Any], *, task_id: str = "", elapsed_time: float = 0.0
+        cls,
+        solution: Dict[str, Any],
+        *,
+        task_id: str = "",
+        elapsed_time: float = 0.0,
+        billing_units: int = 1,
     ) -> "TurnstileSolution":
-        # elapsed_time 在响应顶层（solution 外），cf_clearance 与 recaptcha 族同构。
+        # elapsed_time / billing_units 在响应顶层（solution 外）。
+        # clearance 可能是 {name,value,...} 对象（同 cf_clearance 端点）或裸串。
+        clearance = solution.get("cf_clearance")
+        if isinstance(clearance, dict):
+            clearance = str(clearance.get("value") or "")
         return cls(
             token=str(solution.get("token") or ""),
-            user_agent=str(solution.get("userAgent") or ""),
+            user_agent=str(
+                solution.get("userAgent") or solution.get("user_agent") or ""
+            ),
             method=str(solution.get("method") or ""),
             elapsed_time=elapsed_time if elapsed_time else _as_float(solution.get("elapsed_time")),
             task_id=task_id,
+            cf_clearance=str(clearance or ""),
+            billing_units=max(1, _as_int(billing_units)),
         )
 
 
@@ -132,10 +157,17 @@ class CfClearanceSolution:
     proxy: str = ""
     elapsed_time: float = 0.0
     task_id: str = ""
+    # 计费单元（cf_clearance 恒 1；保留字段与 TurnstileSolution 口径一致）。
+    billing_units: int = 1
 
     @classmethod
     def from_solution(
-        cls, solution: Dict[str, Any], *, task_id: str = "", elapsed_time: float = 0.0
+        cls,
+        solution: Dict[str, Any],
+        *,
+        task_id: str = "",
+        elapsed_time: float = 0.0,
+        billing_units: int = 1,
     ) -> "CfClearanceSolution":
         cookie = solution.get("cf_clearance") or {}
         return cls(
@@ -145,6 +177,7 @@ class CfClearanceSolution:
             proxy=str(solution.get("proxy") or ""),
             elapsed_time=elapsed_time if elapsed_time else _as_float(solution.get("elapsed_time")),
             task_id=task_id,
+            billing_units=max(1, _as_int(billing_units)),
         )
 
 
@@ -264,6 +297,14 @@ class PigeonwClient:
             # socket.timeout=TimeoutError，urlopen 的 timeout 参数同时管建连与读）。
             raise PigeonwError(
                 f"request timed out calling {path}", error_code="HTTP_TIMEOUT", detail=str(exc)
+            ) from exc
+        except (ConnectionError, http.client.HTTPException) as exc:
+            # 连接已建立之后的读阶段错误（连接被重置 / 响应体不完整 / 坏状态行）
+            # 不经过 URLError——裸穿会打断 solve() 的轮询瞬态容忍循环，任务被
+            # 中途放弃后平台侧可能仍在跑并在成功时计费。统一包成 PigeonwError，
+            # 让轮询按瞬态错误处理（error_code 为空 → 非确定性错误，继续容忍）。
+            raise PigeonwError(
+                f"connection error reading {path}", error_code="HTTP_CONNECTION", detail=str(exc)
             ) from exc
         try:
             data = json.loads(body)
@@ -396,8 +437,14 @@ class PigeonwClient:
             status = str(data.get("status") or "")
             solution = data.get("solution") or {}
             elapsed = _as_float(data.get("elapsed_time"))
+            # 计费单元（组合成功=2，普通=1）：随成功一起带出，调用方/站端可归因
+            # 成本；平台缺字段按 1 计。
+            billing_units = max(1, _as_int(data.get("billing_units") or 1))
             if kind == "cf_clearance":
-                result = CfClearanceSolution.from_solution(solution, task_id=task_id, elapsed_time=elapsed)
+                result = CfClearanceSolution.from_solution(
+                    solution, task_id=task_id, elapsed_time=elapsed,
+                    billing_units=billing_units,
+                )
                 if not result.cookie_value:
                     raise PigeonwError(
                         f"solver returned no cf_clearance cookie (status={status!r})",
@@ -405,7 +452,10 @@ class PigeonwClient:
                         detail=json.dumps(data, ensure_ascii=False)[:200],
                     )
             else:
-                result = TurnstileSolution.from_solution(solution, task_id=task_id, elapsed_time=elapsed)
+                result = TurnstileSolution.from_solution(
+                    solution, task_id=task_id, elapsed_time=elapsed,
+                    billing_units=billing_units,
+                )
                 if not result.token:
                     raise PigeonwError(
                         f"solver returned no token (status={status!r})",

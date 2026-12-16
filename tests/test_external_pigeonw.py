@@ -159,6 +159,99 @@ def test_solve_returns_cf_clearance_solution():
     assert sol.user_agent == "Mozilla/5.0 UA"
 
 
+# ── 组合计费响应（整页 CF 前置 clearance）──
+
+
+def test_solve_turnstile_combined_billing_snake_user_agent_and_clearance():
+    """组合计费：solution 同时含 token / user_agent（snake）/ cf_clearance。
+
+    官方文档：组合成功「同时返回 token、cf_clearance 和 user_agent」——
+    键名是 snake_case（与 recaptcha 族的 camelCase userAgent 不同），此前只读
+    camelCase 会拿到空 UA，调用方无法满足同出口铁律。
+    """
+    client = _client()
+    bodies = [
+        {"errorId": 0, "taskId": "t-combo"},
+        {
+            "errorId": 0,
+            "status": "ready",
+            "solution": {
+                "token": "0.combo-token",
+                "user_agent": "Mozilla/5.0 combo UA",
+                "cf_clearance": {"name": "cf_clearance", "value": "clr-9", "domain": ".example.com"},
+            },
+            "elapsed_time": 15.3,
+            "billing_units": 2,
+        },
+    ]
+    with mock.patch.object(urllib.request, "urlopen", side_effect=[_urlopen_body(b) for b in bodies]):
+        sol = client.solve("https://example.com", "0x4AAA")
+    assert isinstance(sol, TurnstileSolution)
+    assert sol.token == "0.combo-token"
+    assert sol.user_agent == "Mozilla/5.0 combo UA"
+    assert sol.cf_clearance == "clr-9"
+    assert sol.billing_units == 2
+
+
+def test_solve_turnstile_combined_clearance_as_bare_string():
+    """组合响应的 cf_clearance 兼容裸串形态。"""
+    client = _client()
+    bodies = [
+        {"errorId": 0, "taskId": "t-combo2"},
+        {
+            "errorId": 0,
+            "status": "ready",
+            "solution": {"token": "0.t", "user_agent": "UA", "cf_clearance": "bare-value"},
+            "billing_units": 2,
+        },
+    ]
+    with mock.patch.object(urllib.request, "urlopen", side_effect=[_urlopen_body(b) for b in bodies]):
+        sol = client.solve("https://example.com", "0x4AAA")
+    assert sol.cf_clearance == "bare-value"
+    assert sol.billing_units == 2
+
+
+def test_solve_recaptcha_user_agent_camel_case_still_wins():
+    """recaptcha 族响应是 camelCase ``userAgent``（官方文档）——回退读
+    snake_case 不得改变 camelCase 的取值。"""
+    client = _client()
+    bodies = [
+        {"errorId": 0, "taskId": "t-rc"},
+        {
+            "errorId": 0,
+            "status": "ready",
+            "solution": {"token": "03.x", "userAgent": "Mozilla/5.0 camel", "method": "recaptcha_v3"},
+            "billing_units": 1,
+        },
+    ]
+    with mock.patch.object(urllib.request, "urlopen", side_effect=[_urlopen_body(b) for b in bodies]):
+        sol = client.solve("https://example.com", "6L...", kind="recaptcha_v3", action="login")
+    assert sol.user_agent == "Mozilla/5.0 camel"
+    assert sol.method == "recaptcha_v3"
+    assert sol.cf_clearance == ""
+    assert sol.billing_units == 1
+
+
+def test_solve_tolerates_connection_reset_during_poll():
+    """读阶段连接被重置（非 URLError 家族）必须按瞬态容忍，不弃任务。"""
+    client = _client()
+    bodies = [
+        _urlopen_body({"errorId": 0, "taskId": "t-reset"}),
+        ConnectionResetError(104, "Connection reset by peer"),
+        _urlopen_body({"status": "processing"}),
+        _urlopen_body({
+            "errorId": 0,
+            "status": "ready",
+            "solution": {"token": "0.after-reset"},
+            "elapsed_time": 3.2,
+            "billing_units": 1,
+        }),
+    ]
+    with mock.patch.object(urllib.request, "urlopen", side_effect=bodies):
+        sol = client.solve("https://example.com", "0x4AAA")
+    assert sol.token == "0.after-reset"
+
+
 def test_solve_failure_raises_solve_error():
     client = _client()
     bodies = [
