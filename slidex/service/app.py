@@ -529,12 +529,17 @@ def create_app(
     geetest_solver_factory: Optional[Any] = None,
     slider_cdp_solver_factory: Optional[Any] = None,
     pigeonw_client_factory: Optional[Callable[[], Any]] = None,
+    backup_turnstile_client_factory: Optional[Callable[[], Any]] = None,
     task_ttl_s: int = _TASK_TTL_S,
 ) -> FastAPI:
     """构造服务。所有依赖可注入，测试零网络/零浏览器。"""
     px_solver = solver or PxPressSolver(
         headless=env_bool("SLIDEX_PX_HEADLESS", True),
         concurrency=env_int("SLIDEX_PX_CONCURRENCY", 5),
+    )
+    turnstile_handler = PigeonwHandler(
+        pigeonw_client_factory,
+        backup_client_factory=backup_turnstile_client_factory,
     )
     handlers = [
         PxPressHandler(px_solver),
@@ -543,15 +548,18 @@ def create_app(
         # 必须是两个实例而非一个 handler 挂多个 type_names：
         # HandlerRegistry.canonical_types() 每个 handler 只出一个名字，拆开
         # /health 的 types 才会同时列出 turnstile 与 cf_clearance。
-        PigeonwHandler(pigeonw_client_factory),
+        turnstile_handler,
         PigeonwCfClearanceHandler(pigeonw_client_factory),
     ]
     handler_registry = registry or HandlerRegistry(handlers)
     auth = _Auth(tuple(keys) if keys is not None else _configured_keys())
     store = TaskStore(ttl_s=task_ttl_s)
-    # 白鸽是否可用只在 /health 里如实报告，不影响启动（见模块 docstring）。
+    # 白鸽/备用上游是否可用只在 /health 里如实报告，不影响启动（见模块 docstring）。
     pigeonw_configured = pigeonw_client_factory is not None or bool(
         os.environ.get("SLIDEX_PIGEONW_KEY", "").strip()
+    )
+    turnstile_backup_configured = backup_turnstile_client_factory is not None or bool(
+        os.environ.get("SLIDEX_TURNSTILE_BACKUP_KEY", "").strip()
     )
     # 按 key 的并发闸只作用于浏览器型/非 PX 求解：PX 已有 solver 内部
     # semaphore（SLIDEX_PX_CONCURRENCY），再叠一层会和它互相漂移。
@@ -621,6 +629,10 @@ def create_app(
             # token 型通道（turnstile / cf_clearance）是否已配白鸽 key：false 时
             # 这两个类型仍在 types 里，但任务会以 pigeonw_not_configured 失败。
             "pigeonw_configured": pigeonw_configured,
+            # 备用 Turnstile 上游（0.16.22 createTask/getTaskResult 协议）配置状态
+            # 与当前解析后的主备顺序（实时读取 env，支持变更后重启如实反映）。
+            "turnstile_backup_configured": turnstile_backup_configured,
+            "turnstile_providers": list(turnstile_handler.configured_providers()),
         }
 
     @app.post("/v1/solve")

@@ -12,12 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 from loguru import logger
 
 from slidex._env import env_bool, env_float
+from slidex.external.createtask import (
+    CreateTaskError,
+    CreateTaskSolveError,
+    CreateTaskTimeoutError,
+    build_backup_client_from_env,
+)
 from slidex.external.pigeonw import (
     DEFAULT_BASE_URL,
     PigeonwClient,
@@ -505,15 +512,119 @@ def _pigeonw_failure(exc: Exception) -> HandlerFailure:
     )
 
 
+def _create_task_failure(exc: Exception) -> HandlerFailure:
+    """通用 createTask/getTaskResult 备用上游异常 → 统一失败信封。"""
+    if isinstance(exc, CreateTaskTimeoutError):
+        return HandlerFailure(
+            kind="turnstile_backup_timeout",
+            message=f"no solution within budget: {exc}",
+            retryable=True,
+            code=codes.for_kind("turnstile_backup_timeout"),
+        )
+    if isinstance(exc, CreateTaskSolveError):
+        error_code = exc.error_code or "ERROR_CAPTCHA_UNSOLVABLE"
+        return HandlerFailure(
+            kind="turnstile_backup_unsolvable",
+            message=f"{error_code}: {exc}",
+            retryable=True,
+            data={"backup_error_code": error_code},
+        )
+    error_code = str(getattr(exc, "error_code", "") or "")
+    if error_code == "HTTP_401":
+        return HandlerFailure(
+            kind="turnstile_backup_not_configured",
+            message="backup solver rejected API key (HTTP 401): check SLIDEX_TURNSTILE_BACKUP_KEY",
+            retryable=False,
+        )
+    if error_code in {"HTTP_402", "HTTP_403"}:
+        return HandlerFailure(
+            kind="turnstile_backup_http_error",
+            message=f"{error_code}: backup solver quota/billing or key disabled (not retryable)",
+            retryable=False,
+        )
+    return HandlerFailure(
+        kind="turnstile_backup_http_error",
+        message=f"{error_code or 'NETWORK'}: backup solver call failed ({exc})",
+        retryable=True,
+    )
+
+
+_TURNSTILE_PROVIDER_ALIASES = {
+    "pigeonw": "pigeonw",
+    "backup": "backup",
+    "createtask": "backup",
+}
+
+
+def _resolve_turnstile_providers(*, has_pigeonw: bool, has_backup: bool) -> Tuple[str, ...]:
+    """解析 Turnstile 主备调用顺序（可经 ``SLIDEX_TURNSTILE_PROVIDERS`` 覆盖）。"""
+    raw = os.environ.get("SLIDEX_TURNSTILE_PROVIDERS", "").strip()
+    if raw:
+        order: List[str] = []
+        for item in raw.split(","):
+            token = item.strip().lower()
+            if not token:
+                continue
+            canonical = _TURNSTILE_PROVIDER_ALIASES.get(token)
+            if canonical is None:
+                logger.warning(f"service: ignoring unknown SLIDEX_TURNSTILE_PROVIDERS entry {token!r}")
+                continue
+            if canonical not in order:
+                order.append(canonical)
+        if order:
+            return tuple(order)
+    if has_backup:
+        return ("backup", "pigeonw") if has_pigeonw else ("backup",)
+    return ("pigeonw",)
+
+
+def _turnstile_attempt_budget_s(remaining: float, *, is_last: bool) -> float:
+    """多上游时的单次预算切片：最后一家拿全部剩余预算，避免主上游挂死饿死备上游。"""
+    rem = max(1.0, float(remaining))
+    if is_last or rem <= 10.0:
+        return rem
+    raw_primary = os.environ.get("SLIDEX_TURNSTILE_PRIMARY_TIMEOUT", "").strip()
+    if raw_primary:
+        try:
+            primary_cap = float(raw_primary)
+        except ValueError:
+            primary_cap = 0.0
+        if primary_cap > 0:
+            return max(1.0, min(rem, primary_cap))
+    return min(rem, max(10.0, rem * 0.6))
+
+
 class PigeonwHandler:
-    """``turnstile``：把 url + sitekey (+ action/cdata/proxy) 交给白鸽换 token。"""
+    """``turnstile``：支持白鸽与通用 ``createTask`` 备用上游的可配主备通道。"""
 
     type_names: Sequence[str] = _PIGEONW_TURNSTILE_TYPE_ALIASES
     kind = "turnstile"
     needs_sitekey = True
 
-    def __init__(self, client_factory: Optional[Callable[[], Any]] = None) -> None:
+    def __init__(
+        self,
+        client_factory: Optional[Callable[[], Any]] = None,
+        *,
+        backup_client_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
         self._factory = client_factory
+        self._backup_factory = backup_client_factory
+
+    def _has_pigeonw(self) -> bool:
+        return self._factory is not None or bool(os.environ.get("SLIDEX_PIGEONW_KEY", "").strip())
+
+    def _has_backup(self) -> bool:
+        return self._backup_factory is not None or bool(
+            os.environ.get("SLIDEX_TURNSTILE_BACKUP_KEY", "").strip()
+        )
+
+    def configured_providers(self) -> Tuple[str, ...]:
+        if self.kind != "turnstile":
+            return ("pigeonw",)
+        return _resolve_turnstile_providers(
+            has_pigeonw=self._has_pigeonw(),
+            has_backup=self._has_backup(),
+        )
 
     def _make_client(self) -> Any:
         if self._factory is not None:
@@ -528,6 +639,18 @@ class PigeonwHandler:
             )
         base = os.environ.get("SLIDEX_PIGEONW_BASE", "").strip() or DEFAULT_BASE_URL
         return PigeonwClient(key, base_url=base, timeout_s=_pigeonw_budget_s())
+
+    def _make_backup_client(self) -> Any:
+        if self._backup_factory is not None:
+            return self._backup_factory()
+        client = build_backup_client_from_env(timeout_s=_pigeonw_budget_s())
+        if client is None:
+            raise HandlerFailure(
+                kind="turnstile_backup_not_configured",
+                message="SLIDEX_TURNSTILE_BACKUP_KEY is not set on this station",
+                retryable=False,
+            )
+        return client
 
     def _request_args(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         url = str(
@@ -579,35 +702,85 @@ class PigeonwHandler:
         """创建任务时就校验参数，别让错误拖到轮询才暴露。"""
         self._request_args(payload)
 
+    def _build_active_clients(self) -> List[Tuple[str, Any]]:
+        order = self.configured_providers()
+        active: List[Tuple[str, Any]] = []
+        first_missing: Optional[HandlerFailure] = None
+        for name in order:
+            try:
+                client = self._make_client() if name == "pigeonw" else self._make_backup_client()
+            except HandlerFailure as exc:
+                if first_missing is None:
+                    first_missing = exc
+                continue
+            active.append((name, client))
+        if not active:
+            if first_missing is not None:
+                raise first_missing
+            raise HandlerFailure(
+                kind="pigeonw_not_configured",
+                message="no turnstile upstream configured",
+                retryable=False,
+            )
+        return active
+
     async def solve(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         args = self._request_args(payload)
-        client = self._make_client()
+        active = self._build_active_clients()
         budget = _pigeonw_budget_s()
         if args["timeout_s"] > 0:
             budget = max(1.0, min(budget, args["timeout_s"]))
-        try:
-            # PigeonwClient.solve 是同步阻塞（stdlib urllib 轮询），放线程池，
-            # 不卡事件循环。
-            solution = await asyncio.to_thread(
-                client.solve, args["url"], args["sitekey"],
-                kind=self.kind, action=args["action"], cdata=args["cdata"],
-                proxy=args["proxy"], task_timeout=_pigeonw_task_timeout_s(budget),
-                timeout_s=budget,
+        deadline = time.monotonic() + budget
+        failures: List[Tuple[str, HandlerFailure]] = []
+
+        for idx, (provider, client) in enumerate(active):
+            remaining = budget if idx == 0 else deadline - time.monotonic()
+            if idx > 0 and remaining < 1.0:
+                break
+            attempt_budget = _turnstile_attempt_budget_s(
+                remaining, is_last=(idx == len(active) - 1)
             )
-        except HandlerFailure:
-            raise
-        except Exception as exc:
-            failure = _pigeonw_failure(exc)
-            logger.warning(f"service: pigeonw {self.kind} failed: {failure}")
-            raise failure from None
-        data = self._to_data(solution, args["proxy"])
-        logger.info(
-            f"service: pigeonw {self.kind} solved host={urlsplit(args['url']).hostname} "
-            f"elapsed={data.get('elapsed_time', 0):.1f}s "
-            f"units={getattr(solution, 'billing_units', 1)} "
-            f"proxy={'yes' if args['proxy'] else 'node-default'}"
+            try:
+                # 上游 client.solve 均为同步阻塞（stdlib urllib 轮询），放线程池，
+                # 不卡事件循环。
+                solution = await asyncio.to_thread(
+                    client.solve, args["url"], args["sitekey"],
+                    kind=self.kind, action=args["action"], cdata=args["cdata"],
+                    proxy=args["proxy"], task_timeout=_pigeonw_task_timeout_s(attempt_budget),
+                    timeout_s=attempt_budget,
+                )
+            except HandlerFailure as exc:
+                failures.append((provider, exc))
+                logger.warning(f"service: {provider} {self.kind} failed: {exc}")
+                continue
+            except Exception as exc:
+                failure = _pigeonw_failure(exc) if provider == "pigeonw" else _create_task_failure(exc)
+                failures.append((provider, failure))
+                logger.warning(f"service: {provider} {self.kind} failed: {failure}")
+                continue
+
+            data = self._to_data(solution, args["proxy"])
+            logger.info(
+                f"service: {provider} {self.kind} solved host={urlsplit(args['url']).hostname} "
+                f"elapsed={data.get('elapsed_time', 0):.1f}s "
+                f"units={getattr(solution, 'billing_units', 1)} "
+                f"proxy={'yes' if args['proxy'] else 'node-default'}"
+            )
+            return data
+
+        assert failures
+        last_provider, last_failure = failures[-1]
+        if len(failures) == 1:
+            raise last_failure
+        prior = "; ".join(f"{name}={err.kind}" for name, err in failures[:-1])
+        raise HandlerFailure(
+            kind=last_failure.kind,
+            message=f"{last_failure.message} (after {prior}; last={last_provider})",
+            retryable=last_failure.retryable,
+            status_code=last_failure.status_code,
+            code=last_failure.code,
+            data=last_failure.data,
         )
-        return data
 
     def _to_data(self, solution: Any, proxy: str) -> Dict[str, Any]:
         token = str(getattr(solution, "token", "") or "")

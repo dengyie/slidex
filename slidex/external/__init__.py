@@ -5,6 +5,12 @@
 核心依赖保持轻（标准库 urllib）。
 """
 
+from slidex.external.createtask import (
+    CreateTaskError,
+    CreateTaskSolveError,
+    CreateTaskTimeoutError,
+    CreateTaskTurnstileClient,
+)
 from slidex.external.pigeonw import (
     BalanceInfo,
     CfClearanceSolution,
@@ -17,6 +23,10 @@ from slidex.external.pigeonw import (
 )
 
 __all__ = [
+    "CreateTaskTurnstileClient",
+    "CreateTaskError",
+    "CreateTaskSolveError",
+    "CreateTaskTimeoutError",
     "PigeonwClient",
     "PigeonwError",
     "PigeonwSolveError",

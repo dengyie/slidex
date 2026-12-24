@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.16.22] - 2026-12-24
+
+接入通用 `createTask` / `getTaskResult` 备用 Turnstile 求解上游，并支持可配主备顺序与自动故障转移（回应 2026-12-17 起 `pigeonw` 对真实站点持续返回 `ERROR_CAPTCHA_UNSOLVABLE`）。
+
+### Added
+
+- **通用 `createTask` / `getTaskResult` 客户端（`slidex/external/createtask.py`）**：
+  纯标准库 `urllib`，零新增依赖。兼容 CapSolver（`api.capsolver.com`，
+  `AntiTurnstileTaskProxyLess` / `AntiTurnstileTask`，`metadata.action` /
+  `metadata.cdata`）、2Captcha v2（`api.2captcha.com`）、YesCaptcha
+  （`api.yescaptcha.com`）与 CapMonster Cloud（`api.capmonster.cloud`，
+  `TurnstileTaskProxyless` / `TurnstileTask`，顶层 `action`/`data` + 结构化代理字段）。
+  默认 `ProxyLess`；设置 `SLIDEX_TURNSTILE_BACKUP_USE_PROXY=1` 时转发调用方代理
+  （`socks5h://` 自动规整为 `socks5://`）。
+- **Turnstile 可配主备顺序与自动回落（`slidex/service/handlers.py`）**：
+  新增 `SLIDEX_TURNSTILE_PROVIDERS`（如 `backup,pigeonw` 或 `pigeonw,backup`）。
+  未显式指定时：配了 `SLIDEX_TURNSTILE_BACKUP_KEY` 默认 `backup,pigeonw`（先止血），
+  否则仅 `pigeonw`（零行为回归）。多上游启用时按剩余预算切片（可用
+  `SLIDEX_TURNSTILE_PRIMARY_TIMEOUT` 指定主上游上限），失败或超时自动回落下一个已配置上游。
+  `cf_clearance` 通道保持仅走 `pigeonw`。
+- **可观测性与错误码**：`codes.py` 新增 `turnstile_backup_timeout → 1002`；
+  `/health` 新增 `turnstile_backup_configured` 与 `turnstile_providers`（仅增不改）；
+  成功返回信封 `data` 保持原样以维持调用方与既有测试零回归。
+- **配置模板**：`deploy/slidex-captcha.env.example` 补充 `SLIDEX_TURNSTILE_BACKUP_*`、
+  `SLIDEX_TURNSTILE_PROVIDERS` 与 `SLIDEX_TURNSTILE_PRIMARY_TIMEOUT`。
+
+### Tests
+
+- 新增 `tests/test_external_createtask.py` 与 `tests/test_service_turnstile_failover.py`
+  （纯离线假 HTTP / 假 client，覆盖双方言 payload、代理规整、瞬态轮询容错、错误码映射、
+  主备顺序、跳过未配置上游、预算切片、`/health` 字段及 `cf_clearance` 隔离）。
+
 ## [0.16.21] - 2026-12-16
 
 白鸽通道对齐官方文档深查修复（对照 2026-12-16 实时抓取的
